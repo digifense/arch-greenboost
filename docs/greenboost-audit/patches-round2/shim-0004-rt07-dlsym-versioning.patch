@@ -1,0 +1,117 @@
+--- a/greenboost_cuda.map
++++ b/greenboost_cuda.map
+@@ -106,6 +106,18 @@
+         sysinfo;
+ };
+ 
++/* RT-07: glibc >= 2.34 binds dlsym/dlopen at GLIBC_2.34 (libdl merged into
++ * libc).  A reference at 2.34 does not match a 2.2.5 definition, so those
++ * callers (system python3, anything built on glibc >= 2.34) skipped the hooks.
++ * The .symver trampolines in greenboost_cuda_v12.c export the same bodies at
++ * 2.34.  Listed after GLIBC_2.2.5 so the C-level names keep the 2.2.5 default,
++ * exactly like libcudart.so.12 above. */
++GLIBC_2.34 {
++    global:
++        dlopen;
++        dlsym;
++};
++
+ /* GB_HOOKS - unversioned exports for ELF interposition via LD_PRELOAD.
+  * Ensures NVML + CUDA memory hooks resolve even when the caller does NOT
+  * go through our dlsym hook (e.g. PLT-linked or purego-style function
+--- a/greenboost_cuda_shim.c
++++ b/greenboost_cuda_shim.c
+@@ -10434,11 +10434,9 @@
+  *
+  * On glibc >= 2.34 (Ubuntu 22.04+) both are at GLIBC_2.34 / GLIBC_2.2.5.
+  * Priority 101 ensures this runs before the default-priority gb_shim_init. */
+-__attribute__((constructor(101)))
+-static void gb_dlsym_bootstrap(void)
++static void gb_dlsym_resolve_real(void)
+ {
+-    /* PID-1 guard: same rationale as gb_shim_init — never run inside init. */
+-    if (getpid() == 1) return;
++    static int warned;
+ 
+     /* dlsym - try newest version first */
+     real_dlsym_fn = (pfn_dlsym_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+@@ -10451,7 +10449,7 @@
+ 
+     /* MIN-07: Warn if all dlsym version attempts fail - means glibc is older
+      * than 2.0 (impossible in practice) or the runtime is musl/uclibc. */
+-    if (!real_dlsym_fn)
++    if (!real_dlsym_fn && !warned)
+         fprintf(stderr,
+             "[GreenBoost] FATAL: dlvsym failed for all known glibc versions - "
+             "dlsym hook unavailable; Ollama GPU API interception will not work.\n");
+@@ -10465,10 +10463,24 @@
+     if (!real_dlopen_fn)
+         real_dlopen_fn = (pfn_dlopen_t)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.0");
+ 
+-    if (!real_dlopen_fn)
++    if (!real_dlopen_fn && !warned)
+         fprintf(stderr,
+             "[GreenBoost] FATAL: dlvsym failed for all known glibc versions - "
+             "dlopen hook unavailable; RTLD_DEEPBIND stripping will not work.\n");
++    warned = 1;
++}
++
++/* RT-07: callers bound at GLIBC_2.34 (glibc >= 2.34) now reach the hooks, and that
++ * includes code that runs before this library's constructors (a sanitizer runtime
++ * preloaded ahead of the shim, other preload libraries).  The hooks resolve the real
++ * functions lazily so such a caller gets glibc's answer, not NULL.  dlvsym is not
++ * interposed, so the lazy call cannot recurse. */
++__attribute__((constructor(101)))
++static void gb_dlsym_bootstrap(void)
++{
++    /* PID-1 guard: same rationale as gb_shim_init — never run inside init. */
++    if (getpid() == 1) return;
++    gb_dlsym_resolve_real();
+ }
+ 
+ /* Forward declarations for hooks defined later in this file.
+@@ -10610,6 +10622,8 @@
+         }
+     }
+ 
++    if (!real_dlsym_fn)
++        gb_dlsym_resolve_real();
+     if (real_dlsym_fn)
+         return real_dlsym_fn(handle, name);
+ 
+@@ -10644,6 +10658,8 @@
+                 filename ? filename : "(null)");
+     }
+ 
++    if (!real_dlopen_fn)
++        gb_dlsym_resolve_real();
+     if (real_dlopen_fn)
+         return real_dlopen_fn(filename, flags);
+ 
+--- a/greenboost_cuda_v12.c
++++ b/greenboost_cuda_v12.c
+@@ -153,3 +153,24 @@
+ { __cudaRegisterFunction(fatCubinHandle, hostFun, deviceFun, deviceName, thread_limit,
+                           tid, bid, bDim, gDim, wSize); }
+ __asm__(".symver __gb___cudaRegisterFunction_v12, __cudaRegisterFunction@libcudart.so.12");
++
++/* ------------------------------------------------------------------ */
++/*  RT-07: dlsym / dlopen at GLIBC_2.34                                 */
++/*                                                                      */
++/*  glibc >= 2.34 moved libdl into libc and versioned the symbols at    */
++/*  GLIBC_2.34.  The hooks in greenboost_cuda_shim.c are exported at    */
++/*  GLIBC_2.2.5 (default), which a 2.34-bound caller never matches.     */
++/*  These trampolines add the same entry points at 2.34 (non-default    */
++/*  '@': exact-version references resolve to them, new links still      */
++/*  take 2.2.5).  Same body, so behaviour is identical for both.        */
++/* ------------------------------------------------------------------ */
++extern void *dlsym(void *handle, const char *name);
++extern void *dlopen(const char *filename, int flags);
++
++void *__gb_dlsym_v234(void *handle, const char *name)
++{ return dlsym(handle, name); }
++__asm__(".symver __gb_dlsym_v234, dlsym@GLIBC_2.34");
++
++void *__gb_dlopen_v234(const char *filename, int flags)
++{ return dlopen(filename, flags); }
++__asm__(".symver __gb_dlopen_v234, dlopen@GLIBC_2.34");

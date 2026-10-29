@@ -1,0 +1,20 @@
+Round 2, R2-08 (medium, coexistence). With live GPU/shim users and no terminal, _gb_check_live_gpu_users only
+sleeps 5 seconds (greenboost_setup.sh:6407-6410) and the purge then kills them (cmd_clear_memory_pool at 4855,
+_kill_dev_users at 4884). An unattended run therefore kills an in-flight inference job of another client (the
+trading engine behind gb-synapse, a RAG indexer) with no way to say no. This makes the unattended default
+"refuse"; GB_ASSUME_YES=1 keeps the old behaviour for callers that have checked the GPU themselves (the owner
+wrapper 20-greenboost-apply-all.sh already refuses unless the GPU is idle).
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -6405,7 +6405,9 @@
+             gb_confirm "Proceed anyway (kills the jobs above)?" \
+                 || die "Install cancelled , wait for GPU jobs to finish, then re-run."
+         else
+-            gb_warn_ui "Non-interactive run , continuing in 5s (Ctrl+C to abort)…"
++            [[ "${GB_ASSUME_YES:-0}" == "1" ]] \
++                || die "Non-interactive run with live GPU jobs (listed above). Re-run when they finish, or set GB_ASSUME_YES=1 to accept killing them."
++            gb_warn_ui "GB_ASSUME_YES=1 , continuing in 5s (Ctrl+C to abort)…"
+             sleep 5
+         fi
+     fi

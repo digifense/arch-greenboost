@@ -1,0 +1,22 @@
+Round 2, R2-01 (medium). Behaviour change: owner decision before applying.
+`tune-sysctl` writes the long definitive /etc/sysctl.d/99-zzz-greenboost.conf; `tune` (which full-install runs
+right after it, greenboost_setup.sh:14855-14856) calls _tune_persist_sysctl (7272) which rewrites the SAME file
+with 3 keys. Measured on this machine: the file is 172 bytes, vm.overcommit_memory=0, vm.max_map_count=1048576.
+This patch makes the second writer leave the definitive file alone. Effect after the next reboot: the
+documented floor (vm.overcommit_memory=1, max_map_count, compaction, ... see cmd_tune_sysctl) really applies.
+If you prefer the 3-key file, delete the long block in cmd_tune_sysctl instead and do NOT apply this patch.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -7277,6 +7277,11 @@
+ # Write sysctl tunables to the drop-in file (also called by tune-sysctl)
+ _tune_persist_sysctl() {
+     local conf="/etc/sysctl.d/99-zzz-greenboost.conf"
++    # cmd_tune_sysctl owns this file. Do not replace its definitive content with 3 keys (audit R2-01).
++    if [[ -f "$conf" ]] && grep -q 'Definitive sysctl config' "$conf" 2>/dev/null; then
++        gb_info "sysctl: $conf already holds the definitive tunables (kept)"
++        return 0
++    fi
+     cat > "$conf" << 'SCTL'
+ # GreenBoost - persistent sysctl tunables
+ # Written by: greenboost_setup.sh tune

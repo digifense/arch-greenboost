@@ -1,0 +1,27 @@
+Round 2, R2-17 (low). The A2A unit the installer writes still says GB_ORCH_ACTUATE=1 (greenboost_setup.sh:3175)
+while owner script 18 (zz-20-actuation.conf, measured present) turns it off and final-fixes.md makes actuation need a
+token. A reinstall rewrites the unit with =1; the drop-in keeps winning, but a machine without the drop-in starts with the
+gate open. Owner decision: the safe default is 0.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -3159,7 +3159,9 @@
+ #   Environment=GB_A2A_BIND=0.0.0.0:8790
+ #   Environment=GB_A2A_TOKEN=<secret>   # refuses non-loopback bind without this
+ Environment=GB_A2A_BIND=127.0.0.1:8790
+-# Actuation ON by default (real lever moves via A2A/MCP-gated verbs like
++# Actuation OFF by default since the 2026-10 audit (token-gated actuation, SEC findings); the 2026-07-16 incident below
++# explains why it used to be ON. Opt IN with a drop-in: Environment=GB_ORCH_ACTUATE=1 and a token file.
++# (old text) Actuation ON by default (real lever moves via A2A/MCP-gated verbs like
+ # serve_and_repoint) — matches greenboost-supervisor.service's own default
+ # (Environment=GB_ORCH_ACTUATE=1 above). Real incident, 2026-07-16: this was
+ # OFF by default pre-fix, so a fresh install/reinstall silently double-gated
+@@ -3172,7 +3174,7 @@
+ #   systemctl edit greenboost-a2a.service
+ #     [Service]
+ #     Environment=GB_ORCH_ACTUATE=0
+-Environment=GB_ORCH_ACTUATE=1
++Environment=GB_ORCH_ACTUATE=0
+ [Install]
+ WantedBy=multi-user.target
+ A2AEOF

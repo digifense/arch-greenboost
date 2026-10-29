@@ -1,0 +1,17 @@
+Round 2, R2-07 (low-medium, INS-06). gb_initramfs_regen_one keeps ONE copy per image name, refreshed on every
+call. A reinstall regenerates every image twice (do_purge -> gb_remove_initramfs_exclusion -> gb_initramfs_refresh,
+6673 -> gb_install_initramfs_exclusion -> gb_initramfs_refresh), so after the second call the copy is the first
+call's output and the image as it was before GreenBoost touched it is gone. This keeps a first-only `.orig`
+beside the rolling copy (same idea as gb_backup_once).
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -332,6 +332,8 @@
+         if (( avail > size * 2 )); then
+             bak="$bdir/${img##*/}"
+             cp -p "$img" "$bak.new" && mv -f "$bak.new" "$bak" || bak=""
++            # first-only copy of the image as it was before GreenBoost ever regenerated it (audit R2-07)
++            if [[ -n "$bak" && ! -e "$bak.orig" ]]; then cp -p "$bak" "$bak.orig" || true; fi
+         else
+             warn "$bdir has under 2x the image size free: regenerating $kver without a backup copy"
+         fi

@@ -1,0 +1,130 @@
+Round 2, R2-05 (medium, re-opens INS-10). `lsmod | grep -q` under `set -o pipefail` reads a loaded module as
+absent when grep exits first and lsmod dies of SIGPIPE. Round 1 fixed 5 sites; the static test
+(tests/installer/test_static_and_grub.sh:21-22) only matches three files and misses `lsmod 2>/dev/null | grep -q`.
+Still present: greenboost_boot_guard.sh:105 (boot path, `set -uo pipefail`), install_module.sh:111,125,165 (`set -euo
+pipefail`), greenboost_setup_rocky.sh x8 (`set -euo pipefail`). The boot guard uses /sys/module/greenboost, which exists
+exactly when the module is loaded. The test now covers every script.
+
+--- a/greenboost_boot_guard.sh
++++ b/greenboost_boot_guard.sh
+@@ -102,7 +102,7 @@
+ }
+ 
+ # ── already loaded: check IDENTITY, not just presence ───────────────────────
+-if lsmod 2>/dev/null | grep -q '^greenboost\b'; then
++if [[ -d /sys/module/greenboost ]]; then
+     LOADED_VER="$(loaded_field version)"
+     LOADED_SRC="$(loaded_field srcversion)"
+     ONDISK_VER="$(ondisk_field version)"
+--- a/install_module.sh
++++ b/install_module.sh
+@@ -108,7 +108,7 @@
+         gb_warn "dkms not installed"
+     fi
+     echo ""
+-    if lsmod 2>/dev/null | grep -q "^${DRIVER_NAME}\b"; then
++    if grep -q "^${DRIVER_NAME}\b" <<< "$(lsmod 2>/dev/null)"; then
+         gb_ok "Module loaded: $(lsmod | grep "^${DRIVER_NAME}\b")"
+     else
+         gb_info "Module not currently loaded"
+@@ -122,7 +122,7 @@
+     need_root --uninstall
+ 
+     gb_step "Unloading kernel module (if loaded)..."
+-    if lsmod 2>/dev/null | grep -q "^${DRIVER_NAME}\b"; then
++    if grep -q "^${DRIVER_NAME}\b" <<< "$(lsmod 2>/dev/null)"; then
+         rmmod "$DRIVER_NAME" 2>/dev/null && gb_ok "Module unloaded" || gb_warn "rmmod failed - reboot to complete removal"
+     else
+         gb_info "Module not loaded"
+@@ -162,7 +162,7 @@
+ #        This prevents stale DKMS state, old source trees, and leftover kernel
+ #        modules from causing failures on reinstall.
+ gb_step "[0/4] Cleaning previous GreenBoost installation residues..."
+-if lsmod 2>/dev/null | grep -q "^${DRIVER_NAME}\b"; then
++if grep -q "^${DRIVER_NAME}\b" <<< "$(lsmod 2>/dev/null)"; then
+     rmmod "$DRIVER_NAME" 2>/dev/null && gb_ok "Module unloaded" \
+         || gb_warn "rmmod failed - continuing (reboot if module stays stuck)"
+ fi
+--- a/greenboost_setup_rocky.sh
++++ b/greenboost_setup_rocky.sh
+@@ -793,13 +793,13 @@
+     Install with: sudo apt install kernel-headers-$(uname -r)"
+     info "Kernel headers : $kdir  ✓"
+ 
+-    if lsmod | grep -q "^nvidia "; then
++    if grep -q "^nvidia " <<< "$(lsmod)"; then
+         info "NVIDIA driver  : loaded  ✓"
+     else
+         warn "NVIDIA driver not loaded - run: sudo modprobe nvidia"
+     fi
+ 
+-    if lsmod | grep -q "^nvidia_uvm "; then
++    if grep -q "^nvidia_uvm " <<< "$(lsmod)"; then
+         info "NVIDIA UVM     : loaded  ✓  (managed memory / System DDR overflow ready)"
+     else
+         warn "nvidia_uvm not loaded - CUDA UVM overflow unavailable"
+@@ -944,7 +944,7 @@
+         install -m 644 "$_tq_src/greenboost-turboquant.service" /etc/systemd/system/greenboost-turboquant.service
+         systemctl daemon-reload
+         systemctl enable greenboost-turboquant.service 2>/dev/null || true
+-        if lsmod | grep -q "^greenboost "; then
++        if grep -q "^greenboost " <<< "$(lsmod)"; then
+             systemctl restart greenboost-turboquant.service 2>/dev/null || true
+         fi
+         gb_ok "TurboQuant daemon installed + enabled"
+@@ -1149,7 +1149,7 @@
+     local golden_max="${GB_GOLDEN_MAX}"
+     local ecores_only="${GB_PCORES_ONLY}"
+ 
+-    if lsmod | grep -q "^${DRIVER_NAME} "; then
++    if grep -q "^${DRIVER_NAME} " <<< "$(lsmod)"; then
+         warn "Module already loaded - reloading..."
+         # Stop consumers before rmmod to avoid EBUSY
+         for svc in ollama llama-server; do
+@@ -1192,7 +1192,7 @@
+ 
+ cmd_unload() {
+     need_root unload
+-    if lsmod | grep -q "^${DRIVER_NAME} "; then
++    if grep -q "^${DRIVER_NAME} " <<< "$(lsmod)"; then
+         rmmod "$DRIVER_NAME" && info "GreenBoost unloaded" \
+             || die "rmmod failed - check: dmesg | tail -5"
+     else
+@@ -1385,7 +1385,7 @@
+     rmdir /var/lib/greenboost 2>/dev/null || true
+ 
+     # 9. Unload kernel module - done last so all consumers are gone.
+-    if lsmod | grep -q "^${DRIVER_NAME} "; then
++    if grep -q "^${DRIVER_NAME} " <<< "$(lsmod)"; then
+         if rmmod "$DRIVER_NAME" 2>/dev/null; then
+             gb_ok "Kernel module unloaded"
+         else
+@@ -1853,7 +1853,7 @@
+ 
+     # cpuid - lets userspace read CPUID leaves directly. Used by turbostat,
+     # CUDA diagnostics, and microcode_ctl update verification.
+-    if lsmod | grep -q "^cpuid "; then
++    if grep -q "^cpuid " <<< "$(lsmod)"; then
+         info "  [ok]      cpuid  (loaded)"
+     else
+         modprobe cpuid && info "  [loaded]  cpuid" || warn "  cpuid: modprobe failed"
+@@ -1915,7 +1915,7 @@
+     # Fallback: raw sysfs output when Ubuntu script is unavailable
+     gb_header
+     local pool_f="/sys/class/greenboost/greenboost/status"
+-    if lsmod | grep -q "^${DRIVER_NAME} "; then
++    if grep -q "^${DRIVER_NAME} " <<< "$(lsmod)"; then
+         gb_ok "Kernel module loaded"
+     else
+         gb_fail "Kernel module not loaded"
+--- a/tests/installer/test_static_and_grub.sh
++++ b/tests/installer/test_static_and_grub.sh
+@@ -19,7 +19,7 @@
+ check "preloaded audit library is never copied with a bare cp (INS-02)" test -z "$(grep -n 'cp "\$audit_src"' "$SETUP" || true)"
+ check "ollama installer not run from a fixed /tmp name, locally or on feeders (INS-09)" test -z "$(grep -n '/tmp/gb_ollama_install.sh' "$SETUP" | grep -v '^[0-9]*:\s*#' || true)"
+ check "no 'lsmod | grep -q' under pipefail in any script (INS-10)" \
+-    test -z "$(grep -nE '^[^#]*lsmod \| *grep -q' "$REPO/greenboost_setup_arch.sh" "$REPO/configure_boot_machine.sh" "$SETUP" || true)"
++    test -z "$(grep -nE '^[^#]*lsmod[^|#]*\| *grep -q' "$REPO"/*.sh || true)"
+ check "sudoers rules are validated before they are renamed into place (INS-07)" \
+     test "$(grep -c 'visudo -c -f' "$SETUP")" -ge 2 -a -z "$(grep -n '> /etc/sudoers.d/greenboost &&' "$SETUP" || true)"
+ 

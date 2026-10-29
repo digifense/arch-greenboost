@@ -1,0 +1,44 @@
+Round 2, R2-10 (medium). cmd_install and cmd_full_install purge first (do_purge removes greenboost.ko from every
+/lib/modules tree and /var/lib/dkms/greenboost, greenboost_setup.sh:4896-4906) and compile afterwards (6496,
+14763). A compile error on a new kernel leaves a machine with no module and no DKMS entry. The Makefile's
+dkms-install does the same (rm -rf before dkms add/build). This adds a pre-flight `make module` that dies BEFORE
+the purge, and only when the toolchain and headers are already present (full-install installs them later).
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -6452,6 +6452,19 @@
+     return 0
+ }
+ 
++# Prove greenboost.ko compiles for the running kernel BEFORE do_purge removes the installed copy (audit R2-10).
++# Skipped when the toolchain or headers are not there yet (full-install installs them after the purge).
++_gb_preflight_build() {
++    command -v make &>/dev/null && command -v gcc &>/dev/null && [[ -d "/lib/modules/$(uname -r)/build" ]] || return 0
++    local _pf_log; _pf_log="$(mktemp /tmp/gb_preflight.XXXXXX.log)"
++    gb_info "Pre-flight: compiling greenboost.ko before touching the installed copy..."
++    if ! make -C "$MODULE_DIR" module >"$_pf_log" 2>&1; then
++        tail -n 30 "$_pf_log" >&2
++        die "Pre-flight build failed (log: $_pf_log). Nothing was removed: the installed GreenBoost is untouched."
++    fi
++    rm -f "$_pf_log"
++}
++
+ cmd_install() {
+     need_root install
+ 
+@@ -6482,6 +6495,7 @@
+         trap '_gb_install_abort_recover $?' EXIT
+         trap 'exit 130' INT
+         trap 'exit 143' TERM
++        _gb_preflight_build
+         _gb_check_live_gpu_users
+         gb_step 0 4 "Removing previous GreenBoost installation (if any)..."
+         do_purge 0 1
+@@ -14716,6 +14730,7 @@
+ 
+     # The purge + lib swap below kill any in-flight GPU inference , surface
+     # that BEFORE touching anything (interactive: confirm; scripted: warn).
++    _gb_preflight_build
+     _gb_check_live_gpu_users
+ 
+     # 0 - Purge any previous GreenBoost install to guarantee a clean slate

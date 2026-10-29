@@ -1,0 +1,63 @@
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -169,6 +169,17 @@
+     rm -f "$tmp"; return 1
+ }
+ 
++# gb_ollama_default_ctx: the context length Ollama gives a model that names none (OLLAMA_CONTEXT_LENGTH). One global value cannot suit both classes: an
++# embedding model needs at most 8192 tokens, and at 32768 the 8B embedding model took 8.4 GB of a 12 GiB card (audit GBR-04). So the server-wide default is
++# the embedding cap (GB_OLLAMA_EMBED_CTX, default 8192, never above the ladder value) and the ladder value GB_OLLAMA_CTX is kept for chat models, which pass it
++# per request (num_ctx) or in a Modelfile; it is recorded in /etc/greenboost/ollama-ctx.conf for those clients. GB_OLLAMA_SERVER_CTX overrides the default.
++gb_ollama_default_ctx() {
++    local cap="${GB_OLLAMA_EMBED_CTX:-8192}" ladder="${GB_OLLAMA_CTX:-8192}"
++    if [[ -n "${GB_OLLAMA_SERVER_CTX:-}" ]]; then echo "$GB_OLLAMA_SERVER_CTX"
++    elif (( ladder < cap )); then echo "$ladder"
++    else echo "$cap"; fi
++}
++
+ # gb_backup_once <file>: keep the FIRST pre-GreenBoost copy as <file>.gb-orig,
+ # never overwritten, so repeated installs cannot replace the user's original
+ # with our own earlier output. The suffix keeps systemd, udev and sudo from
+@@ -3253,10 +3264,10 @@
+ /GREENBOOST_/d
+ /libgreenboost/d' "$svc"
+         # Inject fresh v2.7 env vars
+-        sed -i "/^\[Service\]/a Environment=\"OLLAMA_FLASH_ATTENTION=1\"\nEnvironment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\nEnvironment=\"OLLAMA_NUM_CTX=${GB_OLLAMA_CTX}\"\nEnvironment=\"OLLAMA_CONTEXT_LENGTH=${GB_OLLAMA_CTX}\"\nEnvironment=\"OLLAMA_MAX_LOADED_MODELS=1\"\nEnvironment=\"OLLAMA_KEEP_ALIVE=${GB_OLLAMA_KEEP_ALIVE:-5m}\"\nEnvironment=\"GREENBOOST_VIRTUAL_VRAM_MB=$((GB_VIRT * 1024))\"\nEnvironment=\"GREENBOOST_DEBUG=0\"\nEnvironment=\"GREENBOOST_ACTIVE=1\"\nEnvironment=\"LD_PRELOAD=/usr/local/lib/libgreenboost_vmm_override.so:/usr/local/lib/libgreenboost_cuda.so\"" "$svc"
++        sed -i "/^\[Service\]/a Environment=\"OLLAMA_FLASH_ATTENTION=1\"\nEnvironment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\nEnvironment=\"OLLAMA_NUM_CTX=$(gb_ollama_default_ctx)\"\nEnvironment=\"OLLAMA_CONTEXT_LENGTH=$(gb_ollama_default_ctx)\"\nEnvironment=\"OLLAMA_MAX_LOADED_MODELS=1\"\nEnvironment=\"OLLAMA_KEEP_ALIVE=${GB_OLLAMA_KEEP_ALIVE:-5m}\"\nEnvironment=\"GREENBOOST_VIRTUAL_VRAM_MB=$((GB_VIRT * 1024))\"\nEnvironment=\"GREENBOOST_DEBUG=0\"\nEnvironment=\"GREENBOOST_ACTIVE=1\"\nEnvironment=\"LD_PRELOAD=/usr/local/lib/libgreenboost_vmm_override.so:/usr/local/lib/libgreenboost_cuda.so\"" "$svc"
+         systemctl daemon-reload
+         info "Ollama service: GreenBoost v3.4 env vars injected (refreshed)"
+-        gb_ok "Ollama context cap set to ${GB_OLLAMA_CTX} tokens (T1: ${GB_PHYS} GB, T2: ${GB_VIRT} GB)"
++        gb_ok "Ollama default context set to $(gb_ollama_default_ctx) tokens, chat ladder ${GB_OLLAMA_CTX} (T1: ${GB_PHYS} GB, T2: ${GB_VIRT} GB)"
+     else
+         warn "Ollama service not found at $svc - skipping"
+     fi
+@@ -3278,6 +3289,7 @@
+     for _f in "$dropin_dir"/*.conf; do
+         [[ -f "$_f" ]] || continue
+         [[ "$(basename "$_f")" == "99-greenboost.conf" ]] && continue
++        [[ "$(basename "$_f")" == "zz-model-slots.conf" ]] && continue   # the owner's memory policy (ops/owner/36); it sorts after 99- and wins on purpose
+         for _var in "${gb_vars[@]}"; do
+             if grep -q "$_var" "$_f" 2>/dev/null; then
+                 gb_backup_once "$_f"
+@@ -3351,8 +3363,9 @@
+ [Service]
+ Environment="OLLAMA_FLASH_ATTENTION=1"
+ Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+-Environment="OLLAMA_NUM_CTX=${GB_OLLAMA_CTX}"
+-Environment="OLLAMA_CONTEXT_LENGTH=${GB_OLLAMA_CTX}"
++# Default context for a model that names none: the embedding cap. Chat models get ${GB_OLLAMA_CTX} per request (see /etc/greenboost/ollama-ctx.conf).
++Environment="OLLAMA_NUM_CTX=$(gb_ollama_default_ctx)"
++Environment="OLLAMA_CONTEXT_LENGTH=$(gb_ollama_default_ctx)"
+ Environment="OLLAMA_MAX_LOADED_MODELS=1"
+ Environment="OLLAMA_KEEP_ALIVE=${GB_OLLAMA_KEEP_ALIVE:-5m}"
+ Environment="GREENBOOST_VIRTUAL_VRAM_MB=$((GB_VIRT * 1024))"
+@@ -3378,6 +3391,9 @@
+             echo "Environment=\"GREENBOOST_FORCE_CC_MAJOR=${_dropin_cc_major}\""
+         fi
+     } | gb_managed_write "$dropin_dir/99-greenboost.conf" 644
++    # Per-class context caps for clients (the unit can only hold one default): embedding models at most 8192, chat models the ladder value.
++    printf '# managed by greenboost_setup.sh: context caps by model class\nembedding=%s\nchat=%s\ndefault=%s\n' \
++        "${GB_OLLAMA_EMBED_CTX:-8192}" "${GB_OLLAMA_CTX}" "$(gb_ollama_default_ctx)" | gb_managed_write /etc/greenboost/ollama-ctx.conf 644
+     systemctl daemon-reload
+     if [[ $_conflict_found -eq 1 ]]; then
+         gb_ok "99-greenboost.conf written - conflicting entries removed from other drop-ins"

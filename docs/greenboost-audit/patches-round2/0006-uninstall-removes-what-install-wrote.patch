@@ -1,0 +1,46 @@
+Round 2, R2-11 (medium, INS-13). Output of `python3 tools/manifest/gbmanifest.py coverage` (installed with no
+removal step): gb-diag-read and its NOPASSWD sudoers rule, tmpfiles.d/greenboost.conf, greenboost_boot_guard.sh,
+the eBPF tracer and netd binaries, profile.d vitals/turboquant, the feeder drop-in 99-greenboost-feed.conf, the
+LD_PRELOAD lines in vllm.service and text-generation-inference.service, the unix-chkpwd AppArmor local override, and
+(measured) the 24 GiB /var/lib/greenboost/swapfile plus its /etc/fstab line and initrd-prev/. The sudoers rule
+outliving the script it permits is the one that matters. Files that a module-only reinstall does not recreate
+(sudoers rule, helper, tmpfiles) and the boot-image copies are removed only on a true uninstall
+(preserve_cluster=0). The greenboost group is kept on purpose: cluster.key is group-owned.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -4969,6 +4969,34 @@
+             grub-mkconfig -o /boot/grub/grub.cfg &>/dev/null || true
+         fi
+     fi
++    # Audit R2-11 / INS-13: things install wrote that no removal step covered (see tools/manifest coverage).
++    rm -f /etc/systemd/system/ollama.service.d/99-greenboost-feed.conf
++    local _svc_x
++    for _svc_x in /etc/systemd/system/vllm.service /etc/systemd/system/text-generation-inference.service; do
++        if [[ -f "$_svc_x" ]] && grep -qE "GREENBOOST_|libgreenboost" "$_svc_x"; then
++            sed -i '/GREENBOOST_/d;/libgreenboost/d' "$_svc_x"
++        fi
++    done
++    if [[ -f /etc/apparmor.d/local/usr.sbin.unix-chkpwd ]] && grep -q "libgreenboost_audit" /etc/apparmor.d/local/usr.sbin.unix-chkpwd; then
++        sed -i '/GreenBoost: allow unix-chkpwd/d;/libgreenboost_audit/d' /etc/apparmor.d/local/usr.sbin.unix-chkpwd
++        apparmor_parser -r /etc/apparmor.d/usr.sbin.unix-chkpwd 2>/dev/null || true
++    fi
++    if [[ "$preserve_cluster" -eq 0 ]]; then
++        # True uninstall only: a module-only reinstall does not recreate these.
++        rm -f /etc/sudoers.d/greenboost-diag-read /usr/local/sbin/gb-diag-read \
++              /etc/tmpfiles.d/greenboost.conf /usr/local/sbin/greenboost_boot_guard.sh \
++              /usr/local/bin/greenboost-ebpf-trace /usr/local/bin/greenboost-netd \
++              /etc/profile.d/greenboost-vitals.sh /etc/profile.d/greenboost-turboquant.sh
++        if [[ -f "$GB_SWAP_FILE" ]]; then
++            swapoff "$GB_SWAP_FILE" 2>/dev/null || true
++            rm -f "$GB_SWAP_FILE"
++            if grep -qF "$GB_SWAP_FILE" /etc/fstab 2>/dev/null; then
++                gb_backup_once /etc/fstab
++                sed -i "\|^${GB_SWAP_FILE}[[:space:]]|d" /etc/fstab
++            fi
++        fi
++        rm -rf /var/lib/greenboost/initrd-prev
++    fi
+     # Undo the initramfs exclusion and rebuild, so a purged machine's boot image
+     # matches one that never had GreenBoost (Installer/Uninstaller Parity).
+     gb_remove_initramfs_exclusion

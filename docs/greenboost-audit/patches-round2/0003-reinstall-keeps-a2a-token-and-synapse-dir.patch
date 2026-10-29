@@ -1,0 +1,28 @@
+Round 2, R2-03 (medium). The reinstall purge keeps only a fixed list of names from /etc/greenboost and then
+`rm -rf /etc/greenboost` (greenboost_setup.sh:5000-5003). Not in the list: a2a.token (the A2A actuation token
+added by final-fixes.md: without it actuation silently goes back to dry run after every reinstall),
+synapse/ (the user-owned HF token directory, recreated empty at 6859-6860) and debug_vitals.enabled.
+Measured: /etc/greenboost has no a2a.token and synapse/ is empty. The static test is widened to match.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -4997,7 +4997,7 @@
+         # `backup` (a directory) is kept too: _gb_backup_create runs BEFORE this
+         # purge on Full Install, and `rm -rf /etc/greenboost` used to delete the
+         # very snapshot it had just taken (INS-14). Hence -e, not -f.
+-        for _kf in cluster.key cluster.conf known_hosts turboquant.enabled ggml_2dev.enabled synapse_token backup; do
++        for _kf in cluster.key cluster.conf known_hosts turboquant.enabled ggml_2dev.enabled synapse_token backup a2a.token debug_vitals.enabled synapse; do
+             [[ -e "/etc/greenboost/$_kf" ]] && cp -a "/etc/greenboost/$_kf" "$_keep_dir/" || true
+         done
+         rm -rf /etc/greenboost
+--- a/tests/installer/test_static_and_grub.sh
++++ b/tests/installer/test_static_and_grub.sh
+@@ -23,7 +23,7 @@
+ check "sudoers rules are validated before they are renamed into place (INS-07)" \
+     test "$(grep -c 'visudo -c -f' "$SETUP")" -ge 2 -a -z "$(grep -n '> /etc/sudoers.d/greenboost &&' "$SETUP" || true)"
+ 
+-check "reinstall purge keeps /etc/greenboost/backup so the pre-install snapshot survives (INS-14)" grep -q 'synapse_token backup; do' "$SETUP"
++check "reinstall purge keeps /etc/greenboost/backup so the pre-install snapshot survives (INS-14)" grep -q 'synapse_token backup .*; do' "$SETUP"
+ 
+ # The cuda-keyring pin for this distro must equal the copy shipped in the repo.
+ pin="$(grep -o '\[ubuntu2604\]=[0-9a-f]\{64\}' "$SETUP" | cut -d= -f2)"

@@ -1,0 +1,188 @@
+--- a/greenboost_cuda_shim.c
++++ b/greenboost_cuda_shim.c
+@@ -2662,17 +2662,20 @@
+  * gb_t2_overflow_bytes themselves; the reservation has already done that.
+  *
+  * Returns 0 if reserved successfully, -1 if reservation would exceed cap. */
++/* GB_T2_CAP_BEGIN (RT-13: the unit test extracts this region) */
+ static inline int gb_t2_try_reserve(size_t bytes)
+ {
+     size_t cap = gb_effective_t2_cap();
+-    if (cap == 0) return 0;  /* cap disabled - caller's responsibility */
+-    size_t prev = atomic_fetch_add_explicit(&gb_t2_overflow_bytes, bytes,
+-                                            memory_order_acq_rel);
+-    if (prev + bytes > cap) {
+-        atomic_fetch_sub_explicit(&gb_t2_overflow_bytes, bytes,
+-                                  memory_order_release);
+-        return -1;
+-    }
++    size_t cur = atomic_load_explicit(&gb_t2_overflow_bytes, memory_order_relaxed);
++    /* CAS loop: the counter never holds more than `cap`, so a refused caller
++     * cannot make a concurrent caller that would fit look over the cap.
++     * cap == 0 means the cap is disabled; the bytes are still accounted, because
++     * every free subtracts them. */
++    do {
++        if (cap != 0 && (cur >= cap || bytes > cap - cur))
++            return -1;
++    } while (!atomic_compare_exchange_weak_explicit(&gb_t2_overflow_bytes, &cur,
++                 cur + bytes, memory_order_acq_rel, memory_order_relaxed));
+     return 0;
+ }
+ 
+@@ -2680,10 +2683,10 @@
+  * failed.  Symmetric with gb_t2_try_reserve. */
+ static inline void gb_t2_release_reserved(size_t bytes)
+ {
+-    if (gb_t2_pool_bytes == 0) return;
+     atomic_fetch_sub_explicit(&gb_t2_overflow_bytes, bytes,
+                               memory_order_release);
+ }
++/* GB_T2_CAP_END */
+ 
+ /* D4/U12: Warn threshold - starts at GB_T2_WARN_PCT; dynamically adjusted by refault tracking. */
+ static inline size_t gb_effective_t2_warn(void)
+@@ -6659,6 +6662,7 @@
+     void *mapped_ptr = NULL;
+     int fd = -1;
+     CUresult ret;
++    int t2_resv = 0;    /* RT-13: Path A/B hold a gb_t2_try_reserve(alloc_bytesize) while set */
+ 
+     /* Lazy cc re-probe: shim constructor fires before cuInit, so the initial
+      * cuDeviceGetAttribute call at startup fails silently and gb_cc_major stays 0.
+@@ -6936,6 +6940,14 @@
+                 goto path_b_hostreg;
+             }
+         }
++        /* RT-13: the check above is advisory; the reservation is what makes the cap hold when
++         * several threads get here together.  Released on every failure path below and
++         * before falling through to Path B (which reserves for itself). */
++        if (gb_t2_try_reserve(alloc_bytesize) != 0) {
++            GB_NVTX_EVENT("OOM_T2_CAP", "T2_DDR", alloc_bytesize >> 20, 0, "path_a_t2_cap_race_try_b");
++            goto path_b_hostreg;
++        }
++        t2_resv = 1;
+         /* ---- Path A (pool): sub-allocate from pre-registered slab ---------- */
+         /* Lazy-init the pool on the first T2 allocation.  pthread_once ensures  */
+         /* exactly-one init across concurrent threads.                           */
+@@ -6953,13 +6965,13 @@
+                     fprintf(stderr, "[GreenBoost] ERR: ht_insert failed (HT full) for Path A pool %zu MB"
+                             " - freeing allocation to avoid leak\n", bytesize >> 20);
+                     gb_pool_free(*dptr, alloc_bytesize);
++                    gb_t2_release_reserved(alloc_bytesize); t2_resv = 0;
+                     return CUDA_ERROR_OUT_OF_MEMORY;
+                 }
+                 ht_set_flags(*dptr, alloc_flags);
+                 if (alloc_flags & GB_ALLOC_KV_CACHE)
+                     atomic_fetch_add_explicit(&g_kv_t2_live_bytes, alloc_bytesize, memory_order_relaxed);
+-                atomic_fetch_add_explicit(&gb_t2_overflow_bytes, alloc_bytesize,
+-                                          memory_order_relaxed);
++                /* RT-13: gb_t2_overflow_bytes was charged by the reservation above. */
+                 gb_log("Path A pool: %zu MB at cuda_ptr=0x%llx host=%p t2=%zu MB",
+                        bytesize >> 20, (unsigned long long)*dptr, host_ptr,
+                        atomic_load_explicit(&gb_t2_overflow_bytes, memory_order_relaxed) >> 20);
+@@ -6977,6 +6989,7 @@
+         mapped_ptr = mmap(NULL, alloc_bytesize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+         if (mapped_ptr == MAP_FAILED) {
+             fprintf(stderr, "[GreenBoost] mmap anonymous failed for %zu MB: %m\n", alloc_bytesize >> 20);
++            gb_t2_release_reserved(alloc_bytesize); t2_resv = 0;
+             return CUDA_ERROR_OUT_OF_MEMORY;
+         }
+ 
+@@ -7012,6 +7025,7 @@
+                         if (real_cuMemHostUnregister) real_cuMemHostUnregister(mapped_ptr);
+                         munmap(mapped_ptr, alloc_bytesize);
+                         close(dmabuf_fd);
++                        gb_t2_release_reserved(alloc_bytesize); t2_resv = 0;
+                         return CUDA_ERROR_OUT_OF_MEMORY;
+                     }
+ 
+@@ -7022,12 +7036,13 @@
+                         if (real_cuMemHostUnregister) real_cuMemHostUnregister(mapped_ptr);
+                         munmap(mapped_ptr, alloc_bytesize);
+                         close(dmabuf_fd);
++                        gb_t2_release_reserved(alloc_bytesize); t2_resv = 0;
+                         return CUDA_ERROR_OUT_OF_MEMORY;
+                     }
+                     ht_set_flags(*dptr, alloc_flags);
+                     if (alloc_flags & GB_ALLOC_KV_CACHE)
+                         atomic_fetch_add_explicit(&g_kv_t2_live_bytes, alloc_bytesize, memory_order_relaxed);
+-                    atomic_fetch_add_explicit(&gb_t2_overflow_bytes, alloc_bytesize, memory_order_relaxed);
++                    /* RT-13: charged by the reservation above. */
+                     gb_log("Path A (DMA-BUF pinned): %zu MB at cuda_ptr=0x%llx (mapped=%p, fd=%d) t2_total=%zu MB",
+                            bytesize >> 20, (unsigned long long)*dptr, mapped_ptr, dmabuf_fd,
+                            atomic_load_explicit(&gb_t2_overflow_bytes, memory_order_relaxed) >> 20);
+@@ -7041,6 +7056,8 @@
+     }
+ 
+ path_b_hostreg:
++    /* RT-13: reaching here from inside Path A means Path A failed: give its reservation back. */
++    if (t2_resv) { gb_t2_release_reserved(alloc_bytesize); t2_resv = 0; }
+     /* ---- Path B: HostReg no-kernel (containers / VMs) ------------------- */
+     /* mmap anonymous pages (2 MB huge preferred, 4 K fallback) and register  */
+     /* directly with the CUDA driver.  No greenboost.ko required - works       */
+@@ -7079,6 +7096,12 @@
+                 return CUDA_ERROR_OUT_OF_MEMORY;
+             }
+         }
++        /* RT-13: reserve before mmap+register; released on the failure paths below. */
++        if (gb_t2_try_reserve(alloc_bytesize) != 0) {
++            GB_NVTX_EVENT("OOM_T2_CAP", "T2_DDR", alloc_bytesize >> 20, 0, "path_b_t2_cap_race_oom");
++            return CUDA_ERROR_OUT_OF_MEMORY;
++        }
++        t2_resv = 1;
+         void *hreg_ptr = NULL;
+ #ifdef MAP_HUGETLB
+ #  ifdef MAP_HUGE_2MB
+@@ -7107,12 +7130,13 @@
+                                 " - freeing allocation to avoid leak\n", bytesize >> 20);
+                         if (real_cuMemHostUnregister) real_cuMemHostUnregister(hreg_ptr);
+                         munmap(hreg_ptr, alloc_bytesize);
++                        gb_t2_release_reserved(alloc_bytesize); t2_resv = 0;
+                         return CUDA_ERROR_OUT_OF_MEMORY;
+                     }
+                     ht_set_flags(*dptr, alloc_flags);
+                     if (alloc_flags & GB_ALLOC_KV_CACHE)
+                         atomic_fetch_add_explicit(&g_kv_t2_live_bytes, alloc_bytesize, memory_order_relaxed);
+-                    atomic_fetch_add_explicit(&gb_t2_overflow_bytes, alloc_bytesize, memory_order_relaxed);
++                    /* RT-13: charged by the reservation above. */
+                     gb_log("Path B (HostReg/no-kmod): %zu MB at cuda_ptr=0x%llx (mapped=%p) t2_total=%zu MB",
+                            bytesize >> 20, (unsigned long long)*dptr, hreg_ptr,
+                            atomic_load_explicit(&gb_t2_overflow_bytes, memory_order_relaxed) >> 20);
+@@ -7126,6 +7150,7 @@
+             GB_NVTX_POP();
+             munmap(hreg_ptr, alloc_bytesize);
+         }
++        if (t2_resv) { gb_t2_release_reserved(alloc_bytesize); t2_resv = 0; }
+         gb_log("Path B (HostReg) failed for %zu MB - returning OOM (no UVM fallback: GPU compute required)", alloc_bytesize >> 20);
+         GB_NVTX_EVENT("OOM_PATH_B_FAIL", "T2_DDR", alloc_bytesize >> 20, 0, "path_b_hostreg_failed");
+     }
+@@ -8152,6 +8177,12 @@
+         host_prop.location.id   = 0;
+         host_prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+ 
++        /* RT-13: reserve before the host allocation so parallel cuMemCreate calls cannot
++         * overshoot the cap together; released below if cuMemCreate fails. */
++        if (gb_t2_try_reserve(size) != 0) {
++            GB_NVTX_EVENT("OOM_T2_CAP", "T2_DDR", size >> 20, 0, "vmm_host_t2_cap_race");
++            return CUDA_ERROR_OUT_OF_MEMORY;
++        }
+         GB_NVTX_PUSH("GB:T2_vmm_host_alloc", GB_NVTX_COLOR_T2);
+         ret = real_cuMemCreate(handle, size, &host_prop, flags);
+         if (ret == CUDA_ERROR_INVALID_VALUE &&
+@@ -8164,7 +8195,7 @@
+         }
+         GB_NVTX_POP();
+         if (ret == CUDA_SUCCESS) {
+-            atomic_fetch_add_explicit(&gb_t2_overflow_bytes, size, memory_order_relaxed);
++            /* RT-13: charged by the reservation above. */
+             __sync_fetch_and_add(&gb_path_b_count, 1);
+             /* Track handle so cuMemRelease can decrement T2 accounting.
+              * This is required for PyTorch expandable_segments: if the
+@@ -8180,6 +8211,7 @@
+             GB_NVTX_EVENT("ALLOC_VMM_HOST", "T2_DDR", size >> 20, 0, "cuMemCreate_host_pinned_ok");
+             return CUDA_SUCCESS;
+         }
++        gb_t2_release_reserved(size);
+         GB_NVTX_EVENT("OOM_VMM_HOST", "T2_DDR", size >> 20, 0, "cuMemCreate_host_pinned_failed");
+         fprintf(stderr,
+                 "[GreenBoost] cuMemCreate VMM host fallback FAILED ret=%d for %zu MB\n",
