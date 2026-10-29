@@ -1,0 +1,207 @@
+SP62-02 (owner decision 2026-10-11: one swapfile). Behaviour change: owner decision before applying. NOT applied.
+GreenBoost's installer provisioned /var/lib/greenboost/swapfile (cmd_feed, greenboost_setup.sh:10689-10711) without ever
+looking at the system swap: GB_SWAP_MIN_GB ("adequate", 8 GB) was declared and never read, GB_SWAP_MAX_GB (120) was never
+applied, and the fstab line had no pri=, so after the first reboot the file (24 GB) and /swap.img (8 GB) ran at the same
+priority -1 (measured /proc/swaps 2026-10-11).
+This patch: (1) gb_swap_auto_ok: no provisioning when /etc/greenboost/gb-swap.conf says GB_SWAP_AUTO=0, or when swap other
+than GreenBoost's own file is at least GB_SWAP_MIN_GB (rounded: an 8 GB swapfile lists 8388604 KiB); the conf is parsed
+(KEY=digits lines), never sourced; (2) GB_SWAP_MAX_GB is enforced; (3) the fstab line gets pri=10 to match swapon -p 10;
+(4) uninstall removes the fstab line even when the file is already gone (owner script 29 deletes the file first);
+(5) GB_VM_SYSCTL=0 in the same conf: the installer writes no vm.swappiness/vm.dirty_* (live, persisted or on revert);
+(6) new test tests/installer/test_single_swapfile.sh (fake root, 14 checks) and its line in run.sh.
+Default behaviour with no conf and no system swap is unchanged. After applying, regenerate tools/manifest/manifest.json
+(python3 tools/manifest/gbmanifest.py, the generator the manifest header names): the fstab append_lines entry and its
+cmd_feed line number change.
+Check: git apply --check docs/greenboost-audit/patches-round2/swap-0001-single-swapfile.patch
+
+Common subdirectories: a/b and b/b
+diff --git a/greenboost_setup.sh b/greenboost_setup.sh
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -108,6 +108,33 @@
+ GB_LOGDIR="/var/log/greenboost"
+ GB_SWAP_MIN_GB=8      # minimum existing swap to consider adequate (skip provisioning)
+ GB_SWAP_MAX_GB=120    # cap for auto-provisioned swapfile
++# Owner switches (SP62-02). One swapfile per machine: when the system already has swap, or the owner wrote
++# GB_SWAP_AUTO=0, GreenBoost never creates another. GB_VM_SYSCTL=0 hands vm.swappiness / vm.dirty_* to the
++# resource programme: the installer then writes and resets none of them. Plain KEY=0|1 lines, parsed, never sourced.
++GB_SWAP_CONF="${GB_SWAP_CONF:-/etc/greenboost/gb-swap.conf}"
++GB_PROC_SWAPS="${GB_PROC_SWAPS:-/proc/swaps}"
++
++gb_swap_conf_get() {    # gb_swap_conf_get KEY DEFAULT
++    local v=""
++    [[ -r "$GB_SWAP_CONF" ]] && v="$(sed -n "s/^${1}=\([0-9][0-9]*\)[[:space:]]*\$/\1/p" "$GB_SWAP_CONF" | tail -1)"
++    echo "${v:-$2}"
++}
++
++gb_swap_other_gb() {    # GB (rounded: an 8 GB swapfile lists 8388604 KiB) of active swap that is NOT the GreenBoost swapfile
++    awk -v f="$GB_SWAP_FILE" 'NR>1 && $1!=f {s+=$3} END{print int(s/1048576+0.5)}' "$GB_PROC_SWAPS" 2>/dev/null || echo 0
++}
++
++gb_swap_auto_ok() {     # 0 = GreenBoost may provision its own swapfile; prints the reason when not
++    local other
++    if [[ "$(gb_swap_conf_get GB_SWAP_AUTO 1)" == 0 ]]; then
++        info "swap: GB_SWAP_AUTO=0 in $GB_SWAP_CONF, GreenBoost provisions no swapfile"; return 1
++    fi
++    other="$(gb_swap_other_gb)"
++    if (( ${other:-0} >= GB_SWAP_MIN_GB )); then
++        info "swap: system swap of ${other} GB is adequate (>= ${GB_SWAP_MIN_GB} GB), no second swapfile"; return 1
++    fi
++    return 0
++}
+ 
+ GB_VERSION="3.4"
+ GB_REPO_API="https://gitlab.com/api/v4/projects/IsolatedOctopi%2Fgreenboost/repository/tags"
+@@ -4149,9 +4176,13 @@
+     gb_ok "PCIe runtime PM → auto (default)"
+ 
+     # VM defaults
+-    sysctl -w vm.swappiness=60 vm.dirty_ratio=20 vm.dirty_background_ratio=10 \
+-              kernel.numa_balancing=1 >/dev/null 2>&1 && \
+-        gb_ok "VM tunables reset to defaults (swappiness=60, dirty_ratio=20)"
++    if [[ "$(gb_swap_conf_get GB_VM_SYSCTL 1)" == 0 ]]; then
++        sysctl -w kernel.numa_balancing=1 >/dev/null 2>&1 || true   # vm.* is owned elsewhere: not reset
++    else
++        sysctl -w vm.swappiness=60 vm.dirty_ratio=20 vm.dirty_background_ratio=10 \
++                  kernel.numa_balancing=1 >/dev/null 2>&1 && \
++            gb_ok "VM tunables reset to defaults (swappiness=60, dirty_ratio=20)"
++    fi
+ 
+     # Remove any runtime-only NVMe tuning persist file written by tune
+     local _nvme_conf="/etc/udev/rules.d/99-greenboost-nvme-runtime.rules"
+@@ -4999,10 +5030,11 @@
+         if [[ -f "$GB_SWAP_FILE" ]]; then
+             swapoff "$GB_SWAP_FILE" 2>/dev/null || true
+             rm -f "$GB_SWAP_FILE"
+-            if grep -qF "$GB_SWAP_FILE" /etc/fstab 2>/dev/null; then
+-                gb_backup_once /etc/fstab
+-                sed -i "\|^${GB_SWAP_FILE}[[:space:]]|d" /etc/fstab
+-            fi
++        fi
++        # outside the -f test: an owner script may have deleted the file and left the fstab line (SP62-02)
++        if grep -qF "$GB_SWAP_FILE" /etc/fstab 2>/dev/null; then
++            gb_backup_once /etc/fstab
++            sed -i "\|^${GB_SWAP_FILE}[[:space:]]|d" /etc/fstab
+         fi
+         rm -rf /var/lib/greenboost/initrd-prev
+         # The product's own log dir (installer logs, netd, ebpf) and state dir, and the group that owned
+@@ -7359,13 +7391,17 @@
+     info "THP               : always"
+ 
+     # ── vm.swappiness → 10 (prefer RAM; only page to NVMe under pressure) ─
+-    sysctl -qw vm.swappiness=10
+-    info "vm.swappiness     : 10 (was default 60)"
++    if [[ "$(gb_swap_conf_get GB_VM_SYSCTL 1)" == 0 ]]; then
++        info "vm.swappiness / vm.dirty_*: owned elsewhere (GB_VM_SYSCTL=0), left alone"
++    else
++        sysctl -qw vm.swappiness=10
++        info "vm.swappiness     : 10 (was default 60)"
+ 
+-    # ── vm.dirty_ratio / background_ratio (reduce write stalls) ──────────
+-    sysctl -qw vm.dirty_ratio=40
+-    sysctl -qw vm.dirty_background_ratio=10
+-    info "vm.dirty_ratio    : 40 / background: 10"
++        # ── vm.dirty_ratio / background_ratio (reduce write stalls) ──────────
++        sysctl -qw vm.dirty_ratio=40
++        sysctl -qw vm.dirty_background_ratio=10
++        info "vm.dirty_ratio    : 40 / background: 10"
++    fi
+ 
+     # ── USB storage scheduler → none + larger read-ahead ─────────────────
+     local _usb_tuned=0
+@@ -7389,6 +7425,12 @@
+ # Write sysctl tunables to the drop-in file (single writer: install, tune and tune-sysctl)
+ _tune_persist_sysctl() {
+     local conf="/etc/sysctl.d/99-zzz-greenboost.conf"
++    if [[ "$(gb_swap_conf_get GB_VM_SYSCTL 1)" == 0 ]]; then
++        printf '# GreenBoost: vm.* tunables are owned by the resource programme (GB_VM_SYSCTL=0 in %s). Nothing set here.\n' \
++            "$GB_SWAP_CONF" > "$conf"
++        gb_ok "sysctl: $conf holds no keys (GB_VM_SYSCTL=0)"
++        return 0
++    fi
+     cat > "$conf" << 'SCTL'
+ # GreenBoost - persistent sysctl tunables
+ # Written by: greenboost_setup.sh tune
+@@ -10691,11 +10733,14 @@
+             if [[ -f "$_swap_target" ]]; then
+                 _cur_swap_gb=$(( $(stat -c%s "$_swap_target" 2>/dev/null || echo 0) / 1073741824 ))
+             fi
+-            if [[ $_cur_swap_gb -lt $_t3_min ]]; then
++            if ! gb_swap_auto_ok; then
++                :   # reason already printed: one swapfile per machine
++            elif [[ $_cur_swap_gb -lt $_t3_min ]]; then
+                 local _disk_free
+                 _disk_free=$(df -BG /var/lib/greenboost 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}')
+                 local _disk_cap=$(( ${_disk_free:-0} * 80 / 100 ))
+                 [[ $_t3_min -gt $_disk_cap ]] && _t3_min=$_disk_cap
++                [[ $_t3_min -gt $GB_SWAP_MAX_GB ]] && _t3_min=$GB_SWAP_MAX_GB
+                 if [[ $_t3_min -gt 0 ]]; then
+                     info "Provisioning T3 swap: ${_t3_min} GB (T1=${_t1_gb} GB × 2) → ${_swap_target}"
+                     swapoff "$_swap_target" 2>/dev/null || true
+@@ -10705,7 +10750,7 @@
+                     mkswap "$_swap_target" >/dev/null
+                     swapon -p 10 "$_swap_target"
+                     if ! grep -qF "$_swap_target" /etc/fstab 2>/dev/null; then
+-                        echo "${_swap_target} swap swap defaults,nofail 0 0" >> /etc/fstab
++                        echo "${_swap_target} swap swap defaults,nofail,pri=10 0 0" >> /etc/fstab
+                     fi
+                     gb_ok "T3 swap: ${_t3_min} GB ready at ${_swap_target}"
+                 else
+diff --git a/tests/installer/run.sh b/tests/installer/run.sh
+--- a/tests/installer/run.sh
++++ b/tests/installer/run.sh
+@@ -3,7 +3,7 @@
+ # (default $TMPDIR or /tmp) for the caller to remove.
+ cd "$(dirname "$0")" || exit 2
+ rc=0
+-for t in test_write_primitives.sh test_initramfs.sh test_static_and_grub.sh test_sysctl_equal.sh; do
++for t in test_write_primitives.sh test_initramfs.sh test_static_and_grub.sh test_sysctl_equal.sh test_single_swapfile.sh; do
+     echo "== $t"; ./"$t" || rc=1
+ done
+ exit $rc
+diff --git a/tests/installer/test_single_swapfile.sh b/tests/installer/test_single_swapfile.sh
+new file mode 100755
+--- /dev/null
++++ b/tests/installer/test_single_swapfile.sh
+@@ -0,0 +1,41 @@
++#!/usr/bin/env bash
++# SP62-02: one swapfile per machine. GreenBoost's installer must not create a second swapfile when the system has
++# swap or the owner set GB_SWAP_AUTO=0, and must own no vm.* sysctl when GB_VM_SYSCTL=0. Fake root, no sudo, no
++# real /proc/swaps, no swapon/mkswap, nothing deleted.
++source "$(dirname "$0")/lib.sh"
++SB="$(new_sandbox)"; echo "sandbox: $SB"; mkdir -p "$SB/etc/greenboost" "$SB/etc/sysctl.d"
++msgs="$SB/msgs"; info() { echo "$*" >> "$msgs"; }; gb_ok() { :; }; sysctl() { :; }
++GB_SWAP_FILE="/var/lib/greenboost/swapfile"; GB_SWAP_MIN_GB=8
++GB_SWAP_CONF="$SB/etc/greenboost/gb-swap.conf"; GB_PROC_SWAPS="$SB/swaps"
++load_fn "$SETUP" gb_swap_conf_get gb_swap_other_gb gb_swap_auto_ok || exit 2
++HDR='Filename Type Size Used Priority'
++swaps() { { echo "$HDR"; for l in "$@"; do echo "$l"; done; } > "$GB_PROC_SWAPS"; }
++SYS='/swap.img file 8388604 8340904 -1'; GBS='/var/lib/greenboost/swapfile file 25165820 24050260 -1'
++
++swaps; check "no swap and no conf: GreenBoost may provision" gb_swap_auto_ok
++swaps "$SYS"; gb_swap_auto_ok; test $? = 1 && ok "8 GB /swap.img (8388604 KiB) is adequate: no second swapfile" || bad "8 GB system swap"
++swaps "$GBS"; check "only GreenBoost's own swapfile present: not counted as system swap, may top up" gb_swap_auto_ok
++swaps "$SYS" "$GBS"; gb_swap_auto_ok; test $? = 1 && ok "system swap plus own file: no provisioning" || bad "system swap plus own file"
++swaps; printf 'GB_SWAP_AUTO=0\n' > "$GB_SWAP_CONF"
++gb_swap_auto_ok; test $? = 1 && ok "GB_SWAP_AUTO=0 blocks provisioning even with no swap" || bad "GB_SWAP_AUTO=0"
++check "reason names the config file" grep -q 'GB_SWAP_AUTO=0' "$msgs"
++printf 'GB_SWAP_AUTO=0; touch %s/pwned\n' "$SB" > "$GB_SWAP_CONF"; gb_swap_auto_ok
++check "conf is parsed, never sourced: a command in the file is not run" test ! -e "$SB/pwned"
++printf '# c\nGB_SWAP_AUTO=1\n' > "$GB_SWAP_CONF"; check "GB_SWAP_AUTO=1 behaves as the default" gb_swap_auto_ok
++
++# vm.* ownership
++load_fn "$SETUP" _tune_persist_sysctl || exit 2
++F="$SB/etc/sysctl.d/99-zzz-greenboost.conf"
++body="$(awk '/^_tune_persist_sysctl\(\) *\{/{p=1} p{print} p&&/^}/{exit}' "$SETUP")"; eval "${body//\/etc\/sysctl.d/$SB/etc/sysctl.d}"
++printf 'GB_VM_SYSCTL=0\n' > "$GB_SWAP_CONF"; _tune_persist_sysctl
++check "GB_VM_SYSCTL=0: sysctl drop-in sets no vm. key" test -z "$(grep -E '^vm\.' "$F" || true)"
++printf '' > "$GB_SWAP_CONF"; _tune_persist_sysctl
++check "default: the 3 measured keys are still written" test "$(grep -cE '^vm\.(swappiness|dirty_ratio|dirty_background_ratio)' "$F")" = 3
++
++# static: cmd_feed gates on the helper, caps at GB_SWAP_MAX_GB, writes pri=10; uninstall removes the fstab line outside the -f test
++feed="$(awk '/^cmd_feed\(\) *\{/{p=1} p{print} p&&/^}/{exit}' "$SETUP")"
++check "cmd_feed asks gb_swap_auto_ok before provisioning" grep -q 'gb_swap_auto_ok' <<<"$feed"
++check "cmd_feed honours GB_SWAP_MAX_GB" grep -q 'GB_SWAP_MAX_GB' <<<"$feed"
++check "fstab line carries pri=10 (matches swapon -p 10)" grep -q 'defaults,nofail,pri=10' <<<"$feed"
++check "uninstall drops the fstab line even if the file is gone" grep -q 'outside the -f test' "$SETUP"
++summary

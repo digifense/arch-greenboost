@@ -1,0 +1,15 @@
+Round 2, INS-12 / R1 (low). The repo unit still says TimeoutStartSec=60 (greenboost-boot-guard.service:15); the
+installer (6651) and configure_boot_machine.sh (74) rewrite it to 300 after copying. Fixing the source file removes
+the sed and the third version.
+
+--- a/greenboost-boot-guard.service
++++ b/greenboost-boot-guard.service
+@@ -11,7 +11,7 @@
+ RemainAfterExit=yes
+ ExecStart=/usr/local/sbin/greenboost_boot_guard.sh
+ # Best-effort by design (see script) , never let this hold up boot.
+-TimeoutStartSec=60
++TimeoutStartSec=300
+ SuccessExitStatus=0
+ 
+ [Install]

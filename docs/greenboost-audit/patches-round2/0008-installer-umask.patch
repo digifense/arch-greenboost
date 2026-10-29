@@ -1,0 +1,15 @@
+Round 2, R2-06 (low). The installer never sets a umask. sudo ORs the caller's umask with 0022, so a caller with
+a stricter umask (077) gets /etc/profile.d/*.sh, /usr/local/bin/greenboost, udev rules and python modules written
+0600/0700 root-owned: unreadable for everyone else. This machine's umask is 0002 (sudo makes it 0022), so nothing
+is wrong here today.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -33,6 +33,7 @@
+ #   NVME_POOL_GB   GreenBoost soft cap on T3 allocations
+ 
+ set -euo pipefail
++umask 022   # files installed into /etc and /usr/local must be world-readable whatever the caller's umask (audit R2-06)
+ 
+ DRIVER_NAME="greenboost"
+ 

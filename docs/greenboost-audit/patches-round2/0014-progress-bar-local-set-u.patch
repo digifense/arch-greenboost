@@ -1,0 +1,41 @@
+Round 2, R2-13 (high, latent). `local _filled=$(( ... )) _empty=$(( _bar_width - _filled ))` appears three times in
+greenboost_setup.sh: 14532 (cmd_install_build_deps apt progress bar, full-install step 1), 14619 (cmd_install_optional_pkgs)
+and 3622 (opt-in AppArmor injection). All words of a `local` are expanded before it runs, so _filled is unset when _empty is
+computed, and under `set -u` that is fatal (shellcheck SC2318). Reproduced on this machine's bash 5.3.9 with the same shape:
+`bash -c 'set -euo pipefail; f(){ local _pct=50 _bar_width=40; local _filled=$((_pct*_bar_width/100)) _empty=$((_bar_width-_filled)); }; f'`
+-> "_filled: unbound variable", rc 1. The progress loops only run when apt reports a package being installed, so a box whose
+build dependencies are all present (this one) never hits it; a fresh box or feeder dies at step 1, AFTER the purge. Not
+reproduced inside the installer (that would install packages). The patch splits each statement, keeping its indentation.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -3619,7 +3619,8 @@
+             (( _bar_width > 50 )) && _bar_width=50
+             local _name_budget=$(( _remaining - _bar_width ))
+             (( _name_budget < 8 )) && _name_budget=8
+-            local _filled=$(( _pct * _bar_width / 100 )) _empty=$(( _bar_width - _filled ))
++            local _filled=$(( _pct * _bar_width / 100 ))
++            local _empty=$(( _bar_width - _filled ))
+             local _bname_t; _bname_t=$(_trunc "$bname" "$_name_budget")
+             printf "\r  ${C_GRAY}[%d/%d]${C_RESET} ${C_LIME}%s${C_GRAY}%s${C_RESET} %3d%%  ${C_DIM}%-${_name_budget}s${C_RESET}" \
+                 "$_idx" "$_total" \
+@@ -14529,7 +14530,8 @@
+                 (( _bar_width > 40 )) && _bar_width=40
+                 local _name_budget=$(( _remaining - _bar_width ))
+                 (( _name_budget < 8 )) && _name_budget=8
+-                local _filled=$(( _pct * _bar_width / 100 )) _empty=$(( _bar_width - _filled ))
++                local _filled=$(( _pct * _bar_width / 100 ))
++                local _empty=$(( _bar_width - _filled ))
+                 local _pkg_t; _pkg_t=$(_trunc "$_pkg" "$_name_budget")
+                 printf "\r  ${C_GRAY}[%3d%%]${C_RESET} ${C_LIME}%s${C_GRAY}%s${C_RESET}  ${C_DIM}%-${_name_budget}s${C_RESET}" \
+                     "$_pct" \
+@@ -14616,7 +14618,8 @@
+             (( _bar_width > 40 )) && _bar_width=40
+             local _name_budget=$(( _remaining - _bar_width ))
+             (( _name_budget < 8 )) && _name_budget=8
+-            local _filled=$(( _pct * _bar_width / 100 )) _empty=$(( _bar_width - _filled ))
++            local _filled=$(( _pct * _bar_width / 100 ))
++            local _empty=$(( _bar_width - _filled ))
+             local _pkg_t; _pkg_t=$(_trunc "$_pkg" "$_name_budget")
+             printf "\r  ${C_GRAY}[%3d%%]${C_RESET} ${C_LIME}%s${C_GRAY}%s${C_RESET}  ${C_DIM}%-${_name_budget}s${C_RESET}" \
+                 "$_pct" \

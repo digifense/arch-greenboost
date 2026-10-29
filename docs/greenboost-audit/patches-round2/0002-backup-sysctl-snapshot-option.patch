@@ -1,0 +1,19 @@
+Round 2, R2-02 (medium, closes INS-21). `sysctl -a --ignore-errors` is not an option of procps sysctl
+(measured: "sysctl: unrecognized option '--ignore-errors'"), stderr is sent to /dev/null and `|| true` hides the
+exit status, so every pre-install backup has a 0-byte sysctl_state.conf (measured: /etc/greenboost/backup/
+20261002_114312/sysctl_state.conf, 0 bytes). The short option is -e. The patch also warns when the snapshot is empty.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -4594,8 +4594,10 @@
+     # ld.so.preload
+     [[ -f /etc/ld.so.preload ]] && cp --preserve=all /etc/ld.so.preload "${bdir}/ld.so.preload" || true
+     # Kernel tunables (vm/kernel/net subset)
+-    sysctl -a --ignore-errors 2>/dev/null \
++    sysctl -a -e 2>/dev/null \
+         | grep -E '^(vm\.|kernel\.|net\.)' > "${bdir}/sysctl_state.conf" || true
++    [[ -s "${bdir}/sysctl_state.conf" ]] || gb_warn_ui "Backup: the sysctl snapshot is empty, so a restore cannot bring the old values back"
++
+     # CPU governor
+     cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null \
+         > "${bdir}/cpu_governor.txt" || true

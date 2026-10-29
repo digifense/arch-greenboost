@@ -1,0 +1,191 @@
+--- b/greenboost_cuda_shim.c	2026-10-10 19:49:45.691731394 +0200
++++ c/greenboost_cuda_shim.c	2026-10-10 19:49:45.701686765 +0200
+@@ -2847,6 +2847,8 @@
+  *   pid=<shim PID>
+  *   ts=<CLOCK_REALTIME seconds>
+  */
++/* RT-11: only the process that wrote the phase file may remove it. */
++static volatile pid_t gb_phase_file_pid = 0;
+ static void gb_write_phase_file(int phase, uint64_t idle_ms)
+ {
+     static const char *phase_names[] = {
+@@ -2880,6 +2882,7 @@
+     ssize_t _wr = write(fd, buf, (size_t)n);
+     (void)_wr;
+     close(fd);
++    gb_phase_file_pid = getpid();
+ }
+ 
+ /*
+@@ -6092,6 +6095,11 @@
+ __attribute__((destructor))
+ static void gb_shim_fini(void)
+ {
++    /* RT-12: a forked child that exits through exit() (not _exit/exec) shares the parent's
++     * table of CUDA handles and fds, none of which are valid in the child (CUDA is not
++     * fork-safe).  Leave them to the kernel and to the parent. */
++    if (gb_in_child_after_fork)
++        return;
+     if (initialized) {
+         gb_write_stats();  /* final snapshot before unload */
+         /* Clean exit (SIGTERM/normal exit): remove this process's own
+@@ -6146,7 +6154,8 @@
+         gb_dev_fd = -1;
+     }
+     /* Remove phase file so the daemon knows the CUDA process has exited. */
+-    unlink("/run/greenboost/phase");
++    if (gb_phase_file_pid == getpid())
++        unlink("/run/greenboost/phase");
+     gb_log("shim unloaded");
+ }
+ 
+@@ -7919,7 +7928,16 @@
+      * then warm blocks, then retry T2 once before giving up. */
+     {
+         static _Atomic int oom_in_progress = 0;
+-        if (atomic_exchange_explicit(&oom_in_progress, 1, memory_order_acq_rel) == 0) {
++        /* RT-08: the eviction below unmaps allocations the application still holds pointers to
++         * (live KV blocks and, with gb_htable_flush(1), live weights).  It is off unless the
++         * operator opts in with GREENBOOST_OOM_EVICT=1; the default is the honest OOM below. */
++        static int oom_evict_opt_in = -1;
++        if (oom_evict_opt_in < 0) {
++            const char *e = getenv("GREENBOOST_OOM_EVICT");
++            oom_evict_opt_in = (e && e[0] == '1') ? 1 : 0;
++        }
++        if (oom_evict_opt_in &&
++            atomic_exchange_explicit(&oom_in_progress, 1, memory_order_acq_rel) == 0) {
+             gb_log("smart_alloc: OOM - ARC-evicting KV blocks and retrying");
+             /* U1: target evicting at least bytesize + 10% headroom */
+             size_t target = bytesize + bytesize / 10;
+@@ -7967,8 +7985,12 @@
+ {
+     CUresult ret;
+ 
+-    if (!initialized || !real_cuMemAlloc_v2)
+-        return CUDA_ERROR_OUT_OF_MEMORY;
++    if (!initialized || !real_cuMemAlloc_v2) {
++        /* RT-09: inert shim (GREENBOOST_DISABLE=1, deferred init) must pass through, not fake an OOM. */
++        pfn_cuMemAlloc_v2 fn = real_cuMemAlloc_v2;
++        if (!fn) fn = (pfn_cuMemAlloc_v2)dlsym(RTLD_NEXT, "cuMemAlloc_v2");
++        return fn ? fn(dptr, bytesize) : CUDA_ERROR_NOT_INITIALIZED;
++    }
+ 
+     /* Primary remote path: Ollama called cudaSetDevice(N) for a cluster feeder
+      * (GREENBOOST_GGML_2DEV) - allocate directly on that feeder, mirroring
+@@ -8419,6 +8441,18 @@
+ /*  cuMemFree_v2 override                                               */
+ /* ------------------------------------------------------------------ */
+ 
++/* RT-10: stream-ordered / implicitly synchronising frees promise that work already queued on the
++ * stream (or device) has finished before the memory goes away.  T2 allocations are host memory
++ * the shim releases itself, so the real free never runs and that wait is lost: wait here. */
++static void gb_sync_before_host_release(void *stream, int whole_device)
++{
++    if (whole_device) {
++        if (real_cudaDeviceSynchronize) real_cudaDeviceSynchronize();
++    } else if (real_cudaStreamSynchronize) {
++        real_cudaStreamSynchronize((cudaStream_t)stream);
++    }
++}
++
+ CUresult cuMemFree_v2(CUdeviceptr dptr)
+ {
+     void *mapped_ptr = NULL;
+@@ -8428,8 +8462,12 @@
+     cudaExternalMemory_t ext_mem = NULL;
+     uint32_t flags;
+ 
+-    if (!initialized || !real_cuMemFree_v2)
+-        return CUDA_SUCCESS;
++    if (!initialized || !real_cuMemFree_v2) {
++        /* RT-09: allocations made while the shim was inert came from the real driver; free them. */
++        pfn_cuMemFree_v2 fn = real_cuMemFree_v2;
++        if (!fn) fn = (pfn_cuMemFree_v2)dlsym(RTLD_NEXT, "cuMemFree_v2");
++        return fn ? fn(dptr) : CUDA_SUCCESS;
++    }
+ 
+     /* AUD-06: NULL dptr (dptr == 0) is legal in CUDA - it is a documented no-op.
+      * The hash table uses ptr == 0 as the empty-slot sentinel, so ht_remove(0, ...)
+@@ -8454,6 +8492,9 @@
+         gb_release_kv_t1_bytes(flags, sz, mapped_ptr, ext_mem, managed);
+         gb_log("cuMemFree_v2 ptr=0x%llx size=%zu MB managed=%d mapped_ptr=%p fd=%d ext_mem=%p",
+                (unsigned long long)dptr, sz >> 20, managed, mapped_ptr, fd, (void *)ext_mem);
++        /* RT-10: cuMemFree synchronises with the device; the host-side release below does not. */
++        if (ext_mem || mapped_ptr)
++            gb_sync_before_host_release(NULL, 1);
+         /* Path A zero-copy: CUDA owns the mapping - destroy the external memory handle. */
+         if (ext_mem) {
+             GB_NVTX_EVENT("FREE_A_ZEROCOPY", "T2_DDR", sz >> 20, dptr, "path_a_zerocopy_free");
+@@ -8750,8 +8791,12 @@
+     cudaError_t ret;
+     CUdeviceptr dptr = 0;
+ 
+-    if (!initialized)
+-        return (cudaError_t)CUDA_ERROR_OUT_OF_MEMORY;
++    if (!initialized) {
++        /* RT-09: pass through while inert instead of faking an OOM. */
++        pfn_cudaMallocAsync fn = real_cudaMallocAsync;
++        if (!fn) fn = (pfn_cudaMallocAsync)dlsym(RTLD_NEXT, "cudaMallocAsync");
++        return fn ? fn(devPtr, size, stream) : (cudaError_t)CUDA_ERROR_NOT_INITIALIZED;
++    }
+ 
+     /* Lazy resolve: RTLD_NEXT skips our own symbol, finds real cudaMallocAsync in libcudart */
+     if (!real_cudaMallocAsync)
+@@ -8814,12 +8859,12 @@
+     int fd = -1;
+     cudaExternalMemory_t ext_mem = NULL;
+ 
+-    if (!initialized)
+-        return CUDA_SUCCESS;
+-
+     if (!real_cudaFreeAsync)
+         real_cudaFreeAsync = (pfn_cudaFreeAsync)dlsym(RTLD_NEXT, "cudaFreeAsync");
+ 
++    if (!initialized)   /* RT-09: free what the inert shim passed through */
++        return real_cudaFreeAsync ? real_cudaFreeAsync(devPtr, stream) : CUDA_SUCCESS;
++
+     /* Remote cluster pointer - delegate to netc */
+     if (dptr && gb_is_remote_ptr((uint64_t)dptr)) {
+         gb_netc_free((uint64_t)dptr);
+@@ -8839,6 +8884,8 @@
+     if (ht_remove(dptr, &sz, &managed, &mapped_ptr, &fd, &ext_mem)) {
+         if (!managed)
+             atomic_fetch_add_explicit(&g_local_t1_alloc_bytes, -(ptrdiff_t)sz, memory_order_relaxed);
++        if (mapped_ptr || ext_mem)
++            gb_sync_before_host_release(stream, 0);   /* RT-10: honour stream order */
+         if (mapped_ptr) {
+             if (real_cuMemHostUnregister) real_cuMemHostUnregister(mapped_ptr);
+             munmap(mapped_ptr, sz);
+@@ -8873,8 +8920,12 @@
+     CUdeviceptr dptr = (CUdeviceptr)(uintptr_t)devPtr;
+     uint32_t flags;
+ 
+-    if (!initialized)
+-        return CUDA_SUCCESS; /* free before init: no-op is safe */
++    if (!initialized) {
++        /* RT-09: a pointer from the pass-through cudaMalloc must really be freed. */
++        pfn_cudaFree fn = real_cudaFree;
++        if (!fn) fn = (pfn_cudaFree)dlsym(RTLD_NEXT, "cudaFree");
++        return fn ? fn(devPtr) : CUDA_SUCCESS;
++    }
+ 
+     /* Remote cluster pointer - delegate to netc, never reaches the real driver */
+     if (dptr && gb_is_remote_ptr((uint64_t)dptr)) {
+@@ -8908,6 +8959,8 @@
+         gb_release_kv_t1_bytes(flags, sz, mapped_ptr, ext_mem, managed);
+         gb_log("cudaFree ptr=0x%llx size=%zu MB managed=%d mapped_ptr=%p fd=%d ext_mem=%p",
+                (unsigned long long)dptr, sz >> 20, managed, mapped_ptr, fd, (void *)ext_mem);
++        if (ext_mem || mapped_ptr)
++            gb_sync_before_host_release(NULL, 1);   /* RT-10: cudaFree synchronises the device */
+         /* Path A zero-copy: CUDA owns the mapping - destroy the external memory handle. */
+         if (ext_mem) {
+             if (real_cudaDestroyExternalMemory)
+@@ -10369,6 +10422,8 @@
+     {
+         uint32_t flags = ht_peek_flags(dptr);
+         if (ht_remove(dptr, &sz, &managed, &mapped_ptr, &fd, &ext_mem)) {
++            if (mapped_ptr || ext_mem)
++                gb_sync_before_host_release(hStream, 0);   /* RT-10: honour stream order */
+             gb_release_kv_t1_bytes(flags, sz, mapped_ptr, ext_mem, managed);
+             gb_log("cuMemFreeAsync ptr=0x%llx size=%zu MB managed=%d mapped_ptr=%p fd=%d ext_mem=%p",
+                    (unsigned long long)dptr, sz >> 20, managed, mapped_ptr, fd, (void *)ext_mem);

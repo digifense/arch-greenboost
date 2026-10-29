@@ -94,3 +94,32 @@ in the release after next.
   reclaimed by default), but means the `ambiguous` bucket is currently only
   reachable by processes that self-report to dataflux (e.g. a torch/
   diffusion worker), not by anything gb-synapse launches.
+
+## Releasing a job's own T2 without root (read only; no code added)
+
+The kernel already frees a process's T2/T3 buffers when it closes
+`/dev/greenboost` (`gb_close()`), and a watchdog reaps buffers of dead PIDs
+every `idle_cleanup_sec` seconds (default 30) when any buffer is still
+allocated. So after a job exits the pinned memory normally comes back within
+about 30 s without any action. Memory that stays reserved belongs to a
+process that is still alive (for example a long-lived engine that keeps the
+device open): ending that job, not a pool-wide clear, is what releases it.
+
+A process can release its own buffers without root:
+`GB_IOCTL_RELEASE_PID` with `pid=0` (caller's own PID) needs no capability,
+only access to `/dev/greenboost` (group `video`). In Python this is
+`gb_control.release_pid(0)` (dry-run unless actuation is enabled). Another
+PID's buffers need `CAP_SYS_ADMIN`. Neither path loads or unloads a module and
+neither is `greenboost clear memory-pool`.
+
+## Host-memory and per-process peaks (`gb_vitals_helper.py --json`)
+
+Two additive fields, read straight from `/proc` and `/run/greenboost`
+(no supervisor needed):
+
+- `host_memory`: `mem_available_mb`, `swap_free_mb`, `psi_some_avg10`,
+  `psi_full_avg10`. Absolute headroom for admission decisions: swap can be 80%
+  used while tens of GB of RAM are free, so a "swap used %" rule is wrong.
+- `shim_pid_peaks`: `{pid: {"alive": bool, "tier_<tier>_peak_mb": n, ...}}`
+  from each `shim_stats.<pid>` file (T1/T2/T3 peaks per process; a file
+  outlives its process until the shim's reaper removes it).

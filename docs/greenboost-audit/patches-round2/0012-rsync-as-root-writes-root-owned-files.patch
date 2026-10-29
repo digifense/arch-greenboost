@@ -1,0 +1,90 @@
+Round 2, R2-09 (low, inferred). cmd_install_python_files copies vendored trees with `rsync -a --delete` as root
+(greenboost_setup.sh:5454-5613). -a includes -o -g: when the checkout is user-owned (the installer chowns it to
+SUDO_USER at 6507) the copies under /usr/local/lib/greenboost keep the user's uid, so user-level code could rewrite
+python that root services import (serving/ is imported at run time, 5480-5487). Measured today: 0 non-root files
+under /usr/local/lib/greenboost (the tree was root-owned at the last install), so this is a latent hazard, not a
+finding about the live files. --no-owner --no-group makes the copies root-owned whatever the source owner is.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -5451,7 +5451,7 @@
+     # partial clone) only warns.
+     if [[ -d "$MODULE_DIR/synapse_engine" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete "$MODULE_DIR/synapse_engine/" "$_dest/synapse_engine/" 2>/tmp/gb_synapse_engine_sync.log \
++            rsync -a --no-owner --no-group --delete "$MODULE_DIR/synapse_engine/" "$_dest/synapse_engine/" 2>/tmp/gb_synapse_engine_sync.log \
+                 || gb_warn "synapse_engine/ sync failed (see /tmp/gb_synapse_engine_sync.log)"
+         else
+             rm -rf "$_dest/synapse_engine"
+@@ -5467,7 +5467,7 @@
+     # linger on an upgraded install.
+     if [[ -d "$MODULE_DIR/semantics" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete "$MODULE_DIR/semantics/" "$_dest/semantics/" 2>/tmp/gb_semantics_sync.log \
++            rsync -a --no-owner --no-group --delete "$MODULE_DIR/semantics/" "$_dest/semantics/" 2>/tmp/gb_semantics_sync.log \
+                 || gb_warn "semantics/ sync failed (see /tmp/gb_semantics_sync.log)"
+         else
+             rm -rf "$_dest/semantics"
+@@ -5487,7 +5487,7 @@
+     # this repo's MUST-RULE exists to catch.
+     if [[ -d "$MODULE_DIR/serving" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete "$MODULE_DIR/serving/" "$_dest/serving/" 2>/tmp/gb_serving_sync.log \
++            rsync -a --no-owner --no-group --delete "$MODULE_DIR/serving/" "$_dest/serving/" 2>/tmp/gb_serving_sync.log \
+                 || gb_warn "serving/ sync failed (see /tmp/gb_serving_sync.log)"
+         else
+             rm -rf "$_dest/serving"
+@@ -5530,7 +5530,7 @@
+     # pin from lingering after a version bump.
+     if [[ -d "$MODULE_DIR/third_party/llama.cpp" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete --exclude=build-synapse \
++            rsync -a --no-owner --no-group --delete --exclude=build-synapse \
+                 "$MODULE_DIR/third_party/llama.cpp/" "$_dest/third_party/llama.cpp/" 2>/tmp/gb_llamacpp_sync.log \
+                 || gb_warn "third_party/llama.cpp/ sync failed (see /tmp/gb_llamacpp_sync.log)"
+         else
+@@ -5550,7 +5550,7 @@
+     # gb_quant_calib.py itself runs from $_dest instead of the git checkout.
+     if [[ -d "$MODULE_DIR/third_party/auto_round" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete \
++            rsync -a --no-owner --no-group --delete \
+                 "$MODULE_DIR/third_party/auto_round/" "$_dest/third_party/auto_round/" 2>/tmp/gb_autoround_sync.log \
+                 || gb_warn "third_party/auto_round/ sync failed (see /tmp/gb_autoround_sync.log)"
+         else
+@@ -5570,7 +5570,7 @@
+     # from $_dest instead of the git checkout.
+     if [[ -d "$MODULE_DIR/third_party/turboquant" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete \
++            rsync -a --no-owner --no-group --delete \
+                 "$MODULE_DIR/third_party/turboquant/" "$_dest/third_party/turboquant/" 2>/tmp/gb_turboquant_sync.log \
+                 || gb_warn "third_party/turboquant/ sync failed (see /tmp/gb_turboquant_sync.log)"
+         else
+@@ -5594,7 +5594,7 @@
+     # prior version from lingering after an update.
+     if [[ -d "$MODULE_DIR/third_party/gemlite" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete \
++            rsync -a --no-owner --no-group --delete \
+                 "$MODULE_DIR/third_party/gemlite/" "$_dest/third_party/gemlite/" 2>/tmp/gb_gemlite_sync.log \
+                 || gb_warn "third_party/gemlite/ sync failed (see /tmp/gb_gemlite_sync.log)"
+         else
+@@ -5608,7 +5608,7 @@
+ 
+     if [[ -d "$MODULE_DIR/third_party/hqq" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete \
++            rsync -a --no-owner --no-group --delete \
+                 "$MODULE_DIR/third_party/hqq/" "$_dest/third_party/hqq/" 2>/tmp/gb_hqq_sync.log \
+                 || gb_warn "third_party/hqq/ sync failed (see /tmp/gb_hqq_sync.log)"
+         else
+@@ -5958,7 +5958,7 @@
+     # ran (the install-synapse-engine verb can be invoked standalone).
+     if [[ -d "$MODULE_DIR/synapse_engine" ]]; then
+         if command -v rsync >/dev/null 2>&1; then
+-            rsync -a --delete "$MODULE_DIR/synapse_engine/" "$GB_PY_DEST/synapse_engine/" 2>/tmp/gb_synapse_engine_sync.log \
++            rsync -a --no-owner --no-group --delete "$MODULE_DIR/synapse_engine/" "$GB_PY_DEST/synapse_engine/" 2>/tmp/gb_synapse_engine_sync.log \
+                 || gb_warn "synapse_engine/ sync failed (see /tmp/gb_synapse_engine_sync.log)"
+         else
+             rm -rf "$GB_PY_DEST/synapse_engine"

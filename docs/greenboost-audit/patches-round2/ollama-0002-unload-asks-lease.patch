@@ -1,0 +1,62 @@
+--- a/gb_lease_client.py
++++ b/gb_lease_client.py
+@@ -101,3 +101,24 @@
+             arb.release(lid, token=token)
+         except Exception as exc:
+             print(f"gb lease: release of {lid} failed ({exc}); the arbiter drops it when this process exits", file=sys.stderr)
++
++
++def unload_blocked(model: str, *, arbiter=None) -> Optional[dict]:
++    """The holder that makes unloading `model` wrong right now, or None when the unload may go ahead. An unload path (the supervisor's idle reclaim, gb_reclaim, an engine
++    pre-flight) asks this before it sends keep_alive=0 or kills a server: a live lease (not overdue) that names the model, or names none (it is using the card), blocks it.
++    Fails open like lease(): GB_LEASE_OFF=1, a lease held by this process tree, an arbiter that cannot be read, all return None, so an unload that worked before still works."""
++    if os.environ.get("GB_LEASE_OFF") == "1" or os.environ.get(HELD_ENV) or not model:
++        return None
++    try:
++        holders = (arbiter or _arbiter()).status().get("holders", [])
++    except Exception as exc:
++        print(f"gb lease: cannot read the arbiter ({exc}); unload of {model} not checked", file=sys.stderr)
++        return None
++    want = model.split(":")[0].lower()
++    for h in holders:
++        if h.get("overdue"):
++            continue
++        held = (h.get("model") or "").split(":")[0].lower()
++        if not held or held == want:
++            return h
++    return None
+--- a/gb_supervisor.py
++++ b/gb_supervisor.py
+@@ -711,6 +711,14 @@
+         if not name:
+             continue
+         try:
++            import gb_lease_client
++            _held = gb_lease_client.unload_blocked(name)
++        except Exception:
++            _held = None
++        if _held:
++            log.info("Ollama unload of %s skipped: GPU lease held by %s", name, _held.get("client") or _held.get("job"))
++            continue
++        try:
+             # Real bug, 2026-07-14: ollama's /api/generate model-selector
+             # field is "model", not "name" , the previous payload sent
+             # {"name": ..., "keep_alive": 0}, which ollama parses as an
+--- a/gb_reclaim.py
++++ b/gb_reclaim.py
+@@ -122,6 +122,15 @@
+     False on any network/server error."""
+     if not model:
+         return False
++    try:
++        import gb_lease_client
++        held = gb_lease_client.unload_blocked(model)
++    except Exception:
++        held = None
++    if held:
++        if not silent:
++            sys.stderr.write(f"gb_reclaim: not unloading {model}: GPU lease held by {held.get('client') or held.get('job')}\n")
++        return False
+     url = (base_url or _ollama_base_url()) + "/api/generate"
+     payload = json.dumps({"model": model, "keep_alive": 0}).encode()
+     req = urllib.request.Request(url, data=payload,

@@ -1,0 +1,16 @@
+Round 2, R2-12 (info). shellcheck 0.11.0 (now installed on this machine) reports one error in greenboost_setup.sh:
+SC1087 at 5841 (`"$_src[mcp,rag]"`). bash expands it as ${_src} followed by the literal [mcp,rag], which is what
+is wanted, so nothing breaks today; but tests/installer/test_static_and_grub.sh runs `shellcheck -S error` whenever the
+tool exists, so that test FAILS at baseline. Braces make the intent explicit and clear the error.
+
+--- a/greenboost_setup.sh
++++ b/greenboost_setup.sh
+@@ -5838,7 +5838,7 @@
+     # `gb rag-search` permanently broken (ModuleNotFoundError: torch) since the
+     # extra that ships those deps was defined in pyproject.toml but never
+     # actually installed by this function.
+-    if ! "$_venv/bin/pip" install -q "$_src[mcp,rag]" &>/tmp/gb_cli_pip.log; then
++    if ! "$_venv/bin/pip" install -q "${_src}[mcp,rag]" &>/tmp/gb_cli_pip.log; then
+         gb_warn "greenboost-cli pip install failed (see /tmp/gb_cli_pip.log) — skipping CLI install"
+         return 0
+     fi
