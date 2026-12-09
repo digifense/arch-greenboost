@@ -291,7 +291,17 @@ detect_hardware() {
     _t3_needed=$(( _t3_needed * 110 / 100 ))          # 10% buffer
     [[ $_t3_needed -gt 0 && $_t3_needed -lt 32 ]] && _t3_needed=32
     local _t3_disk_gb
-    _t3_disk_gb=$(df -BG /var/lib/greenboost 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}')
+    # Fall back through parent directories when /var/lib/greenboost doesn't
+    # exist yet (fresh install): df exits non-zero, the pipeline yields an
+    # empty string and under `set -euo pipefail` that aborts the whole script
+    # before anything is printed.  Same fix as greenboost_setup.sh.
+    _t3_disk_gb=$(df -BG /var/lib/greenboost 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    if [[ -z "$_t3_disk_gb" ]]; then
+        _t3_disk_gb=$(df -BG /var/lib 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    fi
+    if [[ -z "$_t3_disk_gb" ]]; then
+        _t3_disk_gb=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    fi
     _t3_disk_gb="${_t3_disk_gb:-0}"
     local _t3_disk_cap=$(( _t3_disk_gb * 80 / 100 ))
     [[ $_t3_needed -gt $_t3_disk_cap ]] && _t3_needed=$_t3_disk_cap

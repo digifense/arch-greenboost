@@ -7,7 +7,15 @@ ccflags-y += -fno-strict-overflow
 ccflags-y += -fno-delete-null-pointer-checks
 ccflags-y += -funroll-loops
 ccflags-y += -fno-common
+# -fprefetch-loop-arrays is not implemented on every toolchain (clang-built
+# kernels, e.g. CachyOS, reject it; GCC errors on targets without prefetch
+# patterns).  Probe the compiler that will build this module and only add the
+# flag when it actually accepts it.  Mirrors the GB_PREFETCH_FLAG probe in the
+# top-level Makefile.
+GB_HAS_PREFETCH := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fprefetch-loop-arrays -x c - -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(GB_HAS_PREFETCH),1)
 ccflags-y += -fprefetch-loop-arrays
+endif
 ccflags-y += -Wall
 ccflags-y += -Werror
 
