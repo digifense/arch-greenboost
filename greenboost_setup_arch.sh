@@ -44,6 +44,12 @@ info()  { echo -e "${GRN}[GreenBoost]${NC} $*"; }
 warn()  { echo -e "${YLW}[GreenBoost] WARN:${NC} $*"; }
 die()   { echo -e "${RED}[GreenBoost] ERROR:${NC} $*" >&2; exit 1; }
 
+# gb_warn is used throughout this script (full-install best-effort steps) but
+# was never defined here: under `set -euo pipefail` the first call in a
+# `cmd || gb_warn ...` fallback aborted the whole install with
+# "gb_warn: command not found". Define it next to the other helpers.
+gb_warn() { echo -e "${YLW}[GreenBoost] WARN:${NC} $*"; }
+
 # Module-presence check. Never `lsmod | grep -q` under `set -o pipefail`: grep -q
 # exits on the first match, lsmod can then die of SIGPIPE (141) and the whole
 # pipeline reads as "absent". Same bug, same fix as greenboost_setup.sh.
@@ -291,7 +297,17 @@ detect_hardware() {
     _t3_needed=$(( _t3_needed * 110 / 100 ))          # 10% buffer
     [[ $_t3_needed -gt 0 && $_t3_needed -lt 32 ]] && _t3_needed=32
     local _t3_disk_gb
-    _t3_disk_gb=$(df -BG /var/lib/greenboost 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}')
+    # Fall back through parent directories when /var/lib/greenboost doesn't
+    # exist yet (fresh install): df exits non-zero, the pipeline yields an
+    # empty string and under `set -euo pipefail` that aborts the whole script
+    # before anything is printed.  Same fix as greenboost_setup.sh.
+    _t3_disk_gb=$(df -BG /var/lib/greenboost 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    if [[ -z "$_t3_disk_gb" ]]; then
+        _t3_disk_gb=$(df -BG /var/lib 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    fi
+    if [[ -z "$_t3_disk_gb" ]]; then
+        _t3_disk_gb=$(df -BG / 2>/dev/null | awk 'NR==2{gsub("G",""); print $4}' || true)
+    fi
     _t3_disk_gb="${_t3_disk_gb:-0}"
     local _t3_disk_cap=$(( _t3_disk_gb * 80 / 100 ))
     [[ $_t3_needed -gt $_t3_disk_cap ]] && _t3_needed=$_t3_disk_cap
@@ -367,6 +383,140 @@ check_deps() {
         command -v "$cmd" &>/dev/null || missing+=("$cmd")
     done
     [[ ${#missing[@]} -eq 0 ]] || die "Missing tools: ${missing[*]}"
+}
+
+# Profile helpers used by cmd_load. They live in greenboost_setup.sh (the
+# main script also owns `profile create/list/show`); source them from there
+# so the Arch path honours an active profile instead of dying with
+# "resolve_profile: command not found" under set -euo pipefail. Sourced in a
+# subshell and only the two functions are re-defined here, so none of the
+# main script's top-level code runs in this process.
+_gb_arch_load_profile_helpers() {
+    local main_script="$MODULE_DIR/greenboost_setup.sh"
+    [[ -f "$main_script" ]] || return 0
+    eval "$(awk '
+        /^(load_profile_values|resolve_profile)\(\)/ {infn=1}
+        infn {print}
+        infn && /^\}/ {infn=0}
+    ' "$main_script" 2>/dev/null)" || true
+}
+
+# Enumerate every kernel version that is installed on disk AND has build
+# headers available (/lib/modules/<kver>/build). On CachyOS/Arch this covers
+# all booted kernels (linux-cachyos, -lts, custom builds) because pacman
+# keeps /lib/modules/<kver> for every installed kernel package. Echoes one
+# kver per line; always succeeds (empty output = nothing usable).
+gb_installed_kernel_versions() {
+    local running; running=$(uname -r)
+    local _kv
+    while IFS= read -r _kv; do
+        [[ -z "$_kv" ]] && continue
+        # Only versions with a usable build tree can be compiled against.
+        [[ -e "/lib/modules/${_kv}/build" ]] || continue
+        echo "$_kv"
+    done < <(ls /lib/modules 2>/dev/null | grep -E '^[0-9]' | sort -V)
+    # Guarantee the running kernel is present even if /lib/modules listing
+    # missed it (should not happen, but never silently skip the live kernel).
+    if ! ls /lib/modules 2>/dev/null | grep -qxF "$running"; then
+        [[ -e "/lib/modules/${running}/build" ]] && echo "$running"
+    fi
+    return 0
+}
+
+# Install headers packages for every installed kernel whose build tree is
+# missing. Best-effort: unknown/custom kernels (e.g. locally built) simply
+# get skipped with a notice; the running kernel's headers are handled by
+# cmd_install_build_deps itself.
+gb_install_all_kernel_headers() {
+    local _missing=() _kv _pkg
+    while IFS= read -r _kv; do
+        [[ -e "/lib/modules/${_kv}/build" ]] && continue
+        case "$_kv" in
+            *-cachyos*)     _pkg="linux-cachyos-headers" ;;
+            *cachyos-bore*|*bore*) _pkg="linux-cachyos-bore-headers" ;;
+            *-zen*)         _pkg="linux-zen-headers" ;;
+            *-lts*)         _pkg="linux-lts-headers" ;;
+            *-hardened*)    _pkg="linux-hardened-headers" ;;
+            *-ck*)          _pkg="linux-ck-headers" ;;
+            *)              _pkg="" ;;   # custom/local kernel: no repo pkg
+        esac
+        [[ -n "$_pkg" ]] && _missing+=("$_kv=$_pkg")
+    done < <(gb_installed_kernel_versions)
+
+    if [[ ${#_missing[@]} -eq 0 ]]; then
+        gb_ok "Kernel headers present for all installed kernels"
+        return 0
+    fi
+    local _pkgs=() _entry
+    for _entry in "${_missing[@]}"; do
+        _pkgs+=("${_entry#*=}")
+        gb_info "Missing headers for kernel ${_entry%%=*} -> ${_entry#*=}"
+    done
+    # Deduplicate (two same-flavour kernels share one headers package)
+    local _uniq; _uniq=$(printf '%s\n' "${_pkgs[@]}" | sort -u)
+    info "Installing kernel headers packages: $(tr '\n' ' ' <<<"$_uniq")"
+    pacman -S --noconfirm --needed -q $_uniq 2>/dev/null \
+        || warn "Could not auto-install some header packages - install manually for each kernel variant you boot"
+    return 0
+}
+
+# Build + install greenboost.ko via DKMS for EVERY installed kernel version.
+# `dkms install` only ever covers `uname -r`; `dkms autoinstall` is supposed
+# to cover the rest but silently skips any kernel whose install image
+# (/boot/vmlinuz-*, /efi/loader/entries, ...) dkms does not recognise, which
+# is exactly what happens with several CachyOS kernel layouts. So iterate
+# over /lib/modules explicitly. Best-effort per kernel: one failing/unbooted
+# kernel variant must never abort the whole install.
+gb_dkms_install_all_kernels() {
+    command -v dkms &>/dev/null || { warn "dkms not found - skipping multi-kernel build"; return 0; }
+    local _targets=() _kv _built=0 _failed=0 _skipped=0
+    while IFS= read -r _kv; do
+        [[ -z "$_kv" ]] && continue
+        _targets+=("$_kv")
+    done < <(gb_installed_kernel_versions)
+
+    if [[ ${#_targets[@]} -eq 0 ]]; then
+        warn "No installed kernels with build headers found - module stays built for the running kernel only"
+        return 0
+    fi
+
+    gb_info "Kernels with headers detected: ${_targets[*]}"
+
+    # Headers first: without /lib/modules/<kver>/build dkms cannot target a
+    # kernel at all, so try to fill those gaps before building.
+    gb_install_all_kernel_headers
+
+    for _kv in "${_targets[@]}"; do
+        if [[ ! -e "/lib/modules/${_kv}/build" ]]; then
+            _skipped=$((_skipped + 1))
+            warn "Skipping kernel ${_kv}: no build headers (install the matching linux-*-headers package)"
+            continue
+        fi
+        # Already installed for this kernel? (dkms status lists installed kvers)
+        if dkms status "greenboost/${GB_VERSION}" -k "$_kv" 2>/dev/null | grep -q "installed"; then
+            _built=$((_built + 1))
+            continue
+        fi
+        if dkms build  -m greenboost -v "$GB_VERSION" -k "$_kv" &>/dev/null && \
+           dkms install -m greenboost -v "$GB_VERSION" -k "$_kv" &>/dev/null; then
+            _built=$((_built + 1))
+            gb_ok "Module built + installed for kernel ${_kv}"
+        else
+            _failed=$((_failed + 1))
+            warn "DKMS build failed for kernel ${_kv} (headers missing or clang/GCC mismatch) - continuing"
+        fi
+    done
+
+    # Keep dkms's own bookkeeping happy for future kernel installs.
+    dkms autoinstall -m greenboost -v "$GB_VERSION" &>/dev/null || true
+
+    (( _skipped > 0 )) && gb_info "${_skipped} kernel(s) skipped for missing headers"
+    if (( _built == 0 )); then
+        warn "Module was NOT built for any additional kernel - greenboost will only exist for $(uname -r)"
+    else
+        gb_ok "GreenBoost module installed for ${_built} kernel version(s)"
+    fi
+    return 0
 }
 
 # ---- do_purge - remove ALL previously installed GreenBoost artifacts --------
@@ -615,7 +765,15 @@ cmd_install() {
     cmd_build
 
     make -C "$MODULE_DIR" install || die "Module install failed"
-    gb_ok "Kernel module installed"
+    gb_ok "Kernel module installed (running kernel: $(uname -r))"
+
+    # Build + install greenboost.ko for EVERY installed kernel, not just the
+    # running one. `make install` -> dkms-install only covers `uname -r`, and
+    # its trailing `dkms autoinstall` silently skips kernels whose install
+    # image dkms does not recognise (common CachyOS layout). Without this,
+    # booting any other installed kernel leaves /dev/greenboost missing and
+    # T2 spill silently degrades to OS swap. Best-effort per kernel.
+    gb_dkms_install_all_kernels
 
     cp "$MODULE_DIR/$SHIM_LIB" "$SHIM_DEST/"
     [[ -f "$MODULE_DIR/$AUDIT_LIB"        ]] && cp "$MODULE_DIR/$AUDIT_LIB"        "$SHIM_DEST/"
@@ -633,6 +791,20 @@ cmd_install() {
 # NVMe  : swap ${GB_NVME_SWAP} GB
 options greenboost physical_vram_gb=${GB_PHYS} virtual_vram_gb=${GB_VIRT} safety_reserve_gb=${GB_RESERVE} nvme_pool_gb=${GB_NVME_POOL} t3_max_gb=${GB_NVME_POOL} t3_file_path=/var/lib/greenboost/t3_store pcores_max_cpu=${GB_PCORES_MAX} golden_cpu_min=${GB_GOLDEN_MIN} golden_cpu_max=${GB_GOLDEN_MAX} ecores_only=${GB_PCORES_ONLY}
 MODEOF
+
+    # The T3 backing store lives in /var/lib/greenboost (t3_file_path above).
+    # Create it now: the module opens/creates the file at load time and an
+    # absent directory makes T3 fail open ("T3 backing file unavailable: -2")
+    # on every boot. Same step as greenboost_setup.sh's cmd_install.
+    mkdir -p /var/lib/greenboost
+
+    # Boot-time autoload: without this file systemd-modules-load has nothing
+    # telling it to insert greenboost on the NEXT boot, for ANY installed
+    # kernel (the .ko is now present in every /lib/modules/<kver>).
+    if [[ ! -f /etc/modules-load.d/greenboost.conf ]]; then
+        echo "greenboost" > /etc/modules-load.d/greenboost.conf
+        gb_ok "Boot-time autoload registered: /etc/modules-load.d/greenboost.conf"
+    fi
 
     cat > /etc/profile.d/greenboost.sh << PROFEOF
 # GreenBoost - shell helpers
@@ -653,6 +825,11 @@ WRAPEOF
 cmd_load() {
     need_root load
     detect_hardware
+
+    # resolve_profile / load_profile_values live in greenboost_setup.sh; pull
+    # them in before the profile branch below, otherwise a standalone
+    # `load` with an active profile dies on "command not found" (set -e).
+    _gb_arch_load_profile_helpers
 
     if [[ -n "${GB_PROFILE_FILE:-}" ]]; then
         resolve_profile "$GB_PROFILE_FILE"
@@ -1152,6 +1329,19 @@ cmd_profile() {
 cmd_profile_wizard() { cmd_profile wizard; }
 
 # ---- Steam / MangoHud (delegate to main script) ----------------------------
+
+# steam-launch-guide / logs / inference-logs are implemented in the main,
+# distro-agnostic script. Hand them over instead of dying with
+# "cmd_steam_launch_info: command not found" at dispatch time.
+_gb_delegate_main() {
+    local main_script="$MODULE_DIR/greenboost_setup.sh"
+    [[ -x "$main_script" ]] || die "Requires greenboost_setup.sh next to this script"
+    exec "$main_script" --skip-update-check "$@"
+}
+
+cmd_steam_launch_info() { _gb_delegate_main steam-launch-guide "${@:-}"; }
+cmd_logs()              { _gb_delegate_main logs "${@:-}"; }
+cmd_inference_logs()    { _gb_delegate_main inference-logs "${@:-}"; }
 
 
 cmd_clear_logs() {

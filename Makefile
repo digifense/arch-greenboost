@@ -43,10 +43,18 @@ USE_NCCL   ?= 0
 USE_NVTX   ?= 1
 
 
+# Prefetch-flag probe: -fprefetch-loop-arrays is not implemented on every
+# target/toolchain (e.g. clang-built kernels on CachyOS reject it outright,
+# GCC errors on targets without prefetch patterns).  Test it against the
+# actual compiler instead of hard-coding it; fall back silently when
+# unsupported.  Same pattern as the HAS_32BIT_HEADERS probe below.
+HAS_PREFETCH := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fprefetch-loop-arrays -x c - -o /dev/null >/dev/null 2>&1 && echo 1 || echo 0)
+GB_PREFETCH_FLAG := $(shell [ "$(HAS_PREFETCH)" = 1 ] && echo -fprefetch-loop-arrays)
+
 HAS_AVX2 := $(shell grep -qw avx2 /proc/cpuinfo 2>/dev/null && echo 1 || echo 0)
 COMMON_CFLAGS := -march=native -mtune=native -O3 -funroll-loops -std=gnu11
 COMMON_CFLAGS += -flto -fvisibility=hidden -ffunction-sections -fdata-sections
-COMMON_CFLAGS += -fomit-frame-pointer -fprefetch-loop-arrays
+COMMON_CFLAGS += -fomit-frame-pointer $(GB_PREFETCH_FLAG)
 ifeq ($(HAS_AVX2),1)
 COMMON_CFLAGS += -mavx2
 endif
@@ -73,7 +81,7 @@ AUDIT32_CFLAGS += $(shell test -d /usr/include/i386-linux-gnu && echo -I/usr/inc
 # export the hook functions into the dynamic symbol table.
 SHIM_CFLAGS   := -march=native -mtune=native -O3 -funroll-loops -std=gnu11
 SHIM_CFLAGS   += -flto -ffunction-sections -fdata-sections
-SHIM_CFLAGS   += -fomit-frame-pointer -fno-semantic-interposition -fprefetch-loop-arrays
+SHIM_CFLAGS   += -fomit-frame-pointer -fno-semantic-interposition $(GB_PREFETCH_FLAG)
 # B1: Security hardening - shim is LD_PRELOAD'd into every CUDA process; buffer
 # overflows carry the privilege of the target process.
 SHIM_CFLAGS   += -D_FORTIFY_SOURCE=2 -fstack-protector-strong
